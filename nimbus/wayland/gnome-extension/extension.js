@@ -1,8 +1,9 @@
 /* Nimbus Helper — GNOME Shell 45+ extension (ESM).
  *
  * Runs inside GNOME Shell and exposes what a normal program is not allowed to
- * do under Wayland: list/focus windows, capture the screen and receive a
- * toggle from a Shell-owned keybinding.
+ * do under Wayland: list/focus windows, capture the screen, receive a toggle
+ * from a Shell-owned keybinding, and draw the agent's capsule (see
+ * overlayActor.js) as a chrome actor instead of a GTK window.
  *
  * Session bus: name org.nimbus.Helper, object /org/nimbus/Helper,
  * interface org.nimbus.Helper1.
@@ -10,7 +11,8 @@
  * All handlers are short and synchronous except Screenshot(), which is
  * asynchronous by nature (Shell.Screenshot) and therefore uses the
  * "ScreenshotAsync" convention of Gio.DBusExportedObject: it replies later
- * instead of blocking the Shell's main loop.
+ * instead of blocking the Shell's main loop. Overlay() only touches actors and
+ * integer state, so it stays synchronous.
  */
 
 import Gio from 'gi://Gio';
@@ -20,6 +22,8 @@ import Shell from 'gi://Shell';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+import NimbusOverlay from './overlayActor.js';
 
 const BUS_NAME = 'org.nimbus.Helper';
 const OBJECT_PATH = '/org/nimbus/Helper';
@@ -43,6 +47,12 @@ const IFACE_XML = `
     <method name="Screenshot">
       <arg type="s" direction="out" name="png_base64"/>
     </method>
+    <method name="Overlay">
+      <arg type="s" direction="in" name="state"/>
+      <arg type="s" direction="in" name="transcript"/>
+      <arg type="s" direction="in" name="detail"/>
+    </method>
+    <method name="HideOverlay"/>
     <method name="Toggle"/>
     <signal name="Toggle"/>
   </interface>
@@ -52,12 +62,23 @@ export default class NimbusHelperExtension extends Extension {
     enable() {
         this._dbus = null;
         this._nameId = 0;
+        this._overlay = null;
         this._settings = null;
         this._windowTypes = [
             Meta.WindowType.NORMAL,
             Meta.WindowType.DIALOG,
             Meta.WindowType.MODAL_DIALOG,
         ];
+
+        // The capsule is drawn by the Shell: a GTK window is not reliably the
+        // topmost surface under Wayland. Failures here must not stop the rest
+        // of the helper (window list, screenshot, hotkey) from working.
+        try {
+            this._overlay = new NimbusOverlay();
+        } catch (e) {
+            console.error(`[nimbus-helper] creating the overlay failed: ${e}`);
+            this._overlay = null;
+        }
 
         this._dbus = Gio.DBusExportedObject.wrapJSObject(IFACE_XML, this);
         this._nameId = Gio.bus_own_name(
@@ -78,6 +99,13 @@ export default class NimbusHelperExtension extends Extension {
     }
 
     disable() {
+        try {
+            this._overlay?.destroy();
+        } catch (e) {
+            console.error(`[nimbus-helper] destroying the overlay failed: ${e}`);
+        }
+        this._overlay = null;
+
         try {
             Main.wm.removeKeybinding(KEYBINDING);
         } catch (e) {
@@ -199,6 +227,30 @@ export default class NimbusHelperExtension extends Extension {
 
     Toggle() {
         this._emitToggle();
+    }
+
+    /* Overlay(state, transcript, detail): show or update the capsule that the
+     * Shell draws. Known states are listed in overlayActor.js
+     * (arming, listening, decoding, thinking, acting, done, error, cancelled,
+     * hide). Unknown states are logged and ignored instead of throwing. */
+    Overlay(state, transcript, detail) {
+        try {
+            const options = {
+                transcript: typeof transcript === 'string' ? transcript : '',
+                detail: typeof detail === 'string' ? detail : '',
+            };
+            this._overlay?.setState(String(state ?? ''), options);
+        } catch (e) {
+            console.error(`[nimbus-helper] Overlay(${state}) failed: ${e}`);
+        }
+    }
+
+    HideOverlay() {
+        try {
+            this._overlay?.hide();
+        } catch (e) {
+            console.error(`[nimbus-helper] HideOverlay failed: ${e}`);
+        }
     }
 
     // Async variant: Gio.DBusExportedObject passes (params, invocation) and we

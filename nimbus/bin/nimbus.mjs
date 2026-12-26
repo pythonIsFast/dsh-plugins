@@ -26,6 +26,7 @@ import { createEngine } from '../lib/engine.mjs'
 import { createIpcServer, ipcRequest } from '../lib/ipc.mjs'
 import { runtimeDir, sessionType, socketPath } from '../lib/driver.mjs'
 import { captureScreen, scaleClickPlan } from '../lib/vision.mjs'
+import { gdbusAvailable, helperStatus } from '../lib/wayland.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(HERE, '..')
@@ -204,6 +205,12 @@ async function commandServe() {
   }
 
   let shuttingDown = false
+  // On Wayland the capsule is a GNOME Shell actor: there is no X11 window that
+  // could stay above every window, so the state is pushed over D-Bus instead of
+  // spawning the Python overlay.
+  const shellOverlay = session !== 'x11' && withOverlay
+  let shellOverlayPushed = null
+  let shellOverlayHidden = false
   let overlayProcess = null
   let overlayRestarts = 0
   let asrProcess = null
@@ -353,7 +360,7 @@ async function commandServe() {
             hotkey: activeHotkey,
             hotkeyRequested: hotkey,
             language,
-            overlay: Boolean(overlayProcess),
+            overlay: Boolean(overlayProcess) || shellOverlay,
             alwaysListen,
             listening,
             planner: { mode: plannerMode, connected: plannerPeers.size > 0, last: lastPlanner },
@@ -423,9 +430,42 @@ async function commandServe() {
     },
   })
 
+  /**
+   * Mirror one overlay message into the GNOME Shell extension.
+   *
+   * The daemon re-broadcasts the listening state on every frame, so only real
+   * changes are sent: each gdbus call is a process spawn and a bus round trip.
+   */
+  function pushShellOverlay(message) {
+    if (!shellOverlay) return
+    if (message.type === 'hide') {
+      if (shellOverlayHidden) return
+      shellOverlayHidden = true
+      shellOverlayPushed = null
+      run('gdbus', ['call', '--session', '--dest', 'org.nimbus.Helper',
+        '--object-path', '/org/nimbus/Helper',
+        '--method', 'org.nimbus.Helper1.HideOverlay'], { timeout: 3000 })
+        .catch(() => {})
+      return
+    }
+    if (message.type !== 'open' && message.type !== 'state' && message.type !== 'say') return
+    const state = message.state ?? shellOverlayPushed?.state ?? 'listening'
+    const transcript = String(message.transcript ?? '')
+    const detail = String(message.detail ?? message.text ?? '')
+    const key = `${state}|${transcript}|${detail}`
+    if (key === shellOverlayPushed?.key) return
+    shellOverlayPushed = { key, state }
+    shellOverlayHidden = false
+    run('gdbus', ['call', '--session', '--dest', 'org.nimbus.Helper',
+      '--object-path', '/org/nimbus/Helper',
+      '--method', 'org.nimbus.Helper1.Overlay',
+      state, transcript, detail], { timeout: 3000 }).catch(() => {})
+  }
+
   const broadcast = (message) => {
     trace('out', { type: message.type, state: message.state, detail: message.detail })
     ipc.broadcast(message)
+    try { pushShellOverlay(message) } catch { /* the overlay is never critical */ }
   }
 
   const plannerPending = new Map()
@@ -759,6 +799,10 @@ async function commandServe() {
 
   function startOverlay() {
     if (!withOverlay || shuttingDown) return
+    if (shellOverlay) {
+      log('overlay: drawn by the GNOME shell extension (org.nimbus.Helper1.Overlay)')
+      return
+    }
     if (!existsSync(OVERLAY)) { log(`overlay script missing: ${OVERLAY}`); return }
     const args = [OVERLAY, '--socket', socketFile, '--hotkey', hotkey,
       '--escape-double-ms', String(escapeDoubleMs)]
@@ -935,6 +979,23 @@ async function commandDoctor() {
     try { described = uinput.describeBackend?.(backend) ?? described } catch { /* keep name */ }
     return `${session} · input: ${described} · windows/screenshots need the GNOME extension `
       + '(docs/WAYLAND.md)'
+  })
+  // On X11 xdotool does windows and screenshots, so the helper is not needed and
+  // the check is only a one-line hint. On Wayland it is the only window/screenshot
+  // backend, so a missing gdbus or a silent extension is a real failure.
+  await check('wayland helper', async () => {
+    if (session === 'x11') return 'not needed on X11'
+    if (!gdbusAvailable()) {
+      throw new Error('gdbus not on PATH (package libglib2.0-bin); windows and '
+        + 'screenshots are unavailable')
+    }
+    const status = await helperStatus({ force: true })
+    if (!status.ok) {
+      throw new Error(`${status.error}; install the extension with `
+        + 'wayland/gnome-extension/install.sh, enable it and log in again '
+        + '(docs/WAYLAND.md)')
+    }
+    return 'org.nimbus.Helper answers · window list, focus and screenshots available'
   })
   await check('xdotool', async () => {
     if (session !== 'x11') return 'not used on Wayland (input backend instead)'

@@ -6,12 +6,16 @@
  * gets the picture and answers with coordinates in *image* pixels, which the
  * daemon scales back to screen pixels before clicking.
  *
- * ImageMagick's `import` does the capture (`import -window root`). It is the same
- * tool the test harness screenshots with, so no new daemon is involved.
+ * On X11 ImageMagick's `import` does the capture (`import -window root`). On
+ * Wayland that only sees Xwayland's root window, so the GNOME helper extension
+ * delivers a PNG of the current monitor instead (lib/wayland.mjs); there is no
+ * downscaling step in that path.
  */
 
 import { execFile } from 'node:child_process'
 import { readFile, unlink } from 'node:fs/promises'
+import { sessionType } from './driver.mjs'
+import { screenshotPng } from './wayland.mjs'
 
 /** Widest image the model gets; smaller text would stop being readable. */
 export const VISION_MAX_WIDTH = 1600
@@ -43,12 +47,27 @@ export function jpegSize(buffer) {
 }
 
 /**
- * Capture the whole screen as a downscaled JPEG.
+ * Capture the whole screen for the planner.
+ *
+ * X11: a downscaled JPEG through ImageMagick. Wayland: the helper's PNG of the
+ * current monitor, unchanged (a PNG resize would need an external tool, and the
+ * picture is already a finished product of the compositor).
  *
  * Returns `{ data, mediaType, width, height }` or null when the capture fails
- * (no ImageMagick, no X server): vision is an addition, never a precondition.
+ * (no ImageMagick, no X server, no helper): vision is an addition, never a
+ * precondition.
  */
-export function captureScreen({ display, path, maxWidth = VISION_MAX_WIDTH } = {}) {
+export async function captureScreen({ display, path, maxWidth = VISION_MAX_WIDTH } = {}) {
+  if (sessionType() !== 'x11') {
+    const shot = await screenshotPng()
+    if (!shot.ok) return null
+    return { data: shot.data, mediaType: 'image/png', width: shot.width, height: shot.height }
+  }
+  return captureX11({ display, path, maxWidth })
+}
+
+/** The X11 path: one ImageMagick run, downscaled JPEG file, then read back. */
+function captureX11({ display, path, maxWidth }) {
   return new Promise((resolve) => {
     const args = ['-window', 'root',
       '-resize', `${maxWidth}x`,
@@ -84,8 +103,16 @@ export function captureScreen({ display, path, maxWidth = VISION_MAX_WIDTH } = {
  */
 export function scaleClickPlan(plan, image, screen) {
   if (!plan || !Array.isArray(plan.steps) || !image?.width || !image?.height) return plan
-  const sx = (screen?.width || image.width) / image.width
-  const sy = (screen?.height || image.height) / image.height
+  const screenWidth = Number(screen?.width) || image.width
+  const screenHeight = Number(screen?.height) || image.height
+  // A screenshot *is* the screen, so both must share an aspect ratio. If they do
+  // not, the passed geometry is not the geometry the picture was taken from
+  // (Wayland has no xdotool display query and falls back to a default size):
+  // treat the image as native pixels instead of distorting every click.
+  const imageAspect = image.width / image.height
+  if (Math.abs(screenWidth / screenHeight - imageAspect) > imageAspect * 0.02) return plan
+  const sx = screenWidth / image.width
+  const sy = screenHeight / image.height
   if (Math.abs(sx - 1) < 0.01 && Math.abs(sy - 1) < 0.01) return plan
   return {
     ...plan,
@@ -96,8 +123,8 @@ export function scaleClickPlan(plan, image, screen) {
       if (!Number.isFinite(x) || !Number.isFinite(y)) return step
       return {
         ...step,
-        x: Math.max(0, Math.min(screen?.width ?? Infinity, Math.round(x * sx))),
-        y: Math.max(0, Math.min(screen?.height ?? Infinity, Math.round(y * sy))),
+        x: Math.max(0, Math.min(screenWidth, Math.round(x * sx))),
+        y: Math.max(0, Math.min(screenHeight, Math.round(y * sy))),
       }
     }),
   }

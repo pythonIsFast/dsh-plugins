@@ -1,10 +1,15 @@
 /**
- * X11 desktop driving primitives for Nimbus.
+ * Desktop driving primitives for Nimbus.
  *
- * Every function is a thin, measured wrapper around an external tool that is
- * present on a stock Ubuntu/Zorin X11 desktop: `xdotool` for input and window
- * management, the freedesktop `.desktop` database for launching applications,
- * and `xdg-settings` for the default browser. No native module, no daemon.
+ * X11 uses thin, measured wrappers around tools that are present on a stock
+ * Ubuntu/Zorin desktop: `xdotool` for input and window management, the
+ * freedesktop `.desktop` database for launching applications, and
+ * `xdg-settings` for the default browser. No native module, no daemon.
+ *
+ * Wayland has no global window access, so the window primitives switch to the
+ * Nimbus GNOME extension (`lib/wayland.mjs`, D-Bus `org.nimbus.Helper`) when it
+ * answers and keep the old xdotool behaviour when it does not. Input follows
+ * the same split: XTest on X11, `/dev/uinput` on Wayland (`lib/uinput.mjs`).
  */
 
 import { spawn } from 'node:child_process'
@@ -12,6 +17,12 @@ import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInput, detectInputBackend } from './uinput.mjs'
+import {
+  BUS_NAME as HELPER_BUS_NAME,
+  focusWindow as helperFocusWindow,
+  helperAvailable,
+  listWindows as helperListWindows,
+} from './wayland.mjs'
 
 /** Wall-clock milliseconds with sub-millisecond resolution. */
 export const now = () => Number(process.hrtime.bigint()) / 1e6
@@ -92,6 +103,36 @@ export async function searchWindows({ className, name, pid }) {
   return result.stdout.trim().split('\n').map((line) => line.trim()).filter(Boolean)
 }
 
+// --------------------------------------------------------------------------- //
+// Window backend: X11 (xdotool) vs Wayland (GNOME Shell helper over D-Bus)
+// --------------------------------------------------------------------------- //
+
+// A missing extension is a property of the session, not of the instruction, so
+// the hint below is written once per process instead of once per window lookup.
+let helperNoticeLogged = false
+
+/**
+ * Whether the window primitives have to ask the GNOME helper instead of xdotool.
+ *
+ * X11 always keeps the proven xdotool path. On Wayland the helper is the only
+ * way to list, read and focus windows: without it the primitives keep their old
+ * behaviour (empty lists, failed focus) and one hint is logged. The probe itself
+ * is cached in lib/wayland.mjs, so a keystroke does not spawn gdbus.
+ *
+ * Never throws.
+ */
+async function useWaylandHelper() {
+  if (sessionType() === 'x11') return false
+  if (await helperAvailable()) return true
+  if (!helperNoticeLogged) {
+    helperNoticeLogged = true
+    process.stderr.write(`[nimbus] ${sessionType()} session: ${HELPER_BUS_NAME} is not `
+      + 'answering, so windows and screenshots stay unavailable '
+      + '(wayland/gnome-extension/install.sh, docs/WAYLAND.md)\n')
+  }
+  return false
+}
+
 /**
  * Find application windows by case-insensitive substring on WM_CLASS or title.
  *
@@ -100,6 +141,7 @@ export async function searchWindows({ className, name, pid }) {
  * happens in JavaScript instead, on the same `visibleWindows()` snapshot.
  */
 export async function findWindows({ klass = '', name = '', limit = 6 } = {}) {
+  if (await useWaylandHelper()) return helperFindWindows({ klass, name, limit })
   const needleClass = String(klass).toLowerCase()
   const needleName = String(name).toLowerCase()
   const found = []
@@ -118,6 +160,7 @@ export async function findWindows({ klass = '', name = '', limit = 6 } = {}) {
 }
 
 export async function windowTitle(id) {
+  if (await useWaylandHelper()) return helperWindowField(id, 'title')
   const result = await xdotool(['getwindowname', String(id)])
   return result.code === 0 ? result.stdout.trim() : ''
 }
@@ -136,6 +179,7 @@ export async function windowGeometry(id) {
 
 /** Focus a window without stealing it through the window manager. */
 export async function focusWindow(id) {
+  if (await useWaylandHelper()) return (await helperFocusWindow(id)).ok
   await xdotool(['windowraise', String(id)])
   const activated = await xdotool(['windowactivate', '--sync', String(id)])
   if (activated.code !== 0) await xdotool(['windowfocus', String(id)])
@@ -145,6 +189,7 @@ export async function focusWindow(id) {
 
 /** Every window id currently known to the server (mapped or not). */
 export async function allWindows() {
+  if (await useWaylandHelper()) return helperAllWindows()
   const result = await xdotool(['search', '--name', '.*'])
   return new Set(result.stdout.trim().split('\n').map((line) => line.trim()).filter(Boolean))
 }
@@ -167,6 +212,7 @@ export async function isRealWindow(id) {
 
 /** WM_CLASS of one window (second field), empty when unreadable. */
 export async function windowClass(id) {
+  if (await useWaylandHelper()) return helperWindowField(id, 'class')
   const result = await run('xprop', ['-id', String(id), 'WM_CLASS'])
   const match = /= "?([^",]+)"?/.exec(result.stdout)
   if (!match) return ''
@@ -180,6 +226,7 @@ export async function windowClass(id) {
  * processes that map their real window a second later.
  */
 export async function waitForNewWindow(before, { timeout = 8000, interval = 25 } = {}) {
+  if (await useWaylandHelper()) return helperWaitForNewWindow(before, { timeout, interval })
   const deadline = Date.now() + timeout
   while (Date.now() < deadline) {
     const fresh = (await visibleWindows()).filter((id) => !before.has(id))
@@ -208,6 +255,79 @@ export async function waitForWindow({ className, name, pid, timeout = 6000 }) {
   const result = await xdotool(args, { timeout })
   const id = result.stdout.trim().split('\n').filter(Boolean).pop()
   return id ? id.trim() : null
+}
+
+// --------------------------------------------------------------------------- //
+// Window backend: Wayland via the GNOME helper
+// --------------------------------------------------------------------------- //
+
+/** Topmost first: the helper lists windows bottom-to-top, like xdotool does. */
+function topmostFirst(windows) {
+  return [...windows].reverse()
+}
+
+/**
+ * `findWindows()` on Wayland: one ListWindows call instead of three xdotool
+ * calls per window. Matching and result shape mirror the X11 path, including the
+ * lowercased title/class and skipping Nimbus's own overlay.
+ */
+async function helperFindWindows({ klass, name, limit }) {
+  const reply = await helperListWindows()
+  if (!reply.ok) return []
+  const needleClass = String(klass).toLowerCase()
+  const needleName = String(name).toLowerCase()
+  const found = []
+  for (const window of topmostFirst(reply.windows)) {
+    // xdotool's `--class .` only matches windows that have a WM_CLASS; the
+    // helper equivalent is windows with an application id.
+    if (!window.class) continue
+    const title = window.title.toLowerCase()
+    const className = window.class.toLowerCase()
+    if (className.includes('nimbus-overlay')) continue
+    const classHit = needleClass && className.includes(needleClass)
+    const nameHit = needleName && title.includes(needleName)
+    if (!needleClass && !needleName) found.push({ id: window.id, title, className })
+    else if (classHit || nameHit) found.push({ id: window.id, title, className })
+    if (found.length >= limit) break
+  }
+  return found
+}
+
+/** Title or class of one window, read from a single ListWindows snapshot. */
+async function helperWindowField(id, field) {
+  const reply = await helperListWindows()
+  if (!reply.ok) return ''
+  const wanted = String(id)
+  const window = reply.windows.find((candidate) => candidate.id === wanted)
+  return window ? window[field] ?? '' : ''
+}
+
+/** Every window id the Shell knows, for the "what is new" snapshot. */
+async function helperAllWindows() {
+  const reply = await helperListWindows()
+  if (!reply.ok) return new Set()
+  return new Set(reply.windows.map((window) => window.id))
+}
+
+/**
+ * `waitForNewWindow()` on Wayland: poll the helper list until an id that was not
+ * in `before` appears. A window that only sets its title a moment after mapping
+ * still counts; the titled ones win, like on X11. Each poll is a round trip into
+ * the Shell's main loop, so the cadence is gentler than xdotool's 25 ms.
+ */
+async function helperWaitForNewWindow(before, { timeout, interval }) {
+  const pause = Math.max(interval, 100)
+  const deadline = Date.now() + timeout
+  while (Date.now() < deadline) {
+    const reply = await helperListWindows()
+    if (!reply.ok) return null
+    const fresh = reply.windows.filter((window) => !before.has(window.id))
+    const titled = fresh.filter((window) => window.title)
+    const candidates = titled.length ? titled : fresh
+    if (candidates.length) return candidates[candidates.length - 1].id
+    await new Promise((resolve) => setTimeout(resolve, pause))
+  }
+  return null
 }
 
 // --------------------------------------------------------------------------- //

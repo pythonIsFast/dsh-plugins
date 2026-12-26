@@ -14,9 +14,10 @@ fi
 
 mkdir -p "${DEST_DIR}/schemas"
 
-install -m 0644 "${SRC_DIR}/metadata.json" "${DEST_DIR}/metadata.json"
-install -m 0644 "${SRC_DIR}/extension.js"  "${DEST_DIR}/extension.js"
-install -m 0644 "${SRC_DIR}/README.md"     "${DEST_DIR}/README.md"
+install -m 0644 "${SRC_DIR}/metadata.json"   "${DEST_DIR}/metadata.json"
+install -m 0644 "${SRC_DIR}/extension.js"    "${DEST_DIR}/extension.js"
+install -m 0644 "${SRC_DIR}/overlayActor.js" "${DEST_DIR}/overlayActor.js"
+install -m 0644 "${SRC_DIR}/README.md"       "${DEST_DIR}/README.md"
 install -m 0644 "${SRC_DIR}/schemas/org.gnome.shell.extensions.nimbus-helper.gschema.xml" \
     "${DEST_DIR}/schemas/org.gnome.shell.extensions.nimbus-helper.gschema.xml"
 
