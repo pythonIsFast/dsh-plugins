@@ -281,7 +281,7 @@ export function apply(ctx, config = {}) {
   // Tools
   // ------------------------------------------------------------------------ //
 
-  const tools = ctx.get?.('tools') ?? ctx.tools
+  const tools = ctx.get?.('tools')
 
   if (tools && options.overlayAutoStart) {
     const runTool = {
@@ -415,7 +415,7 @@ export function apply(ctx, config = {}) {
   // /nimbus command: same implementation as the tools, for the user
   // ------------------------------------------------------------------------ //
 
-  const commands = ctx.get?.('commands') ?? ctx.commands
+  const commands = ctx.get?.('commands')
   log(`services: tools=${Boolean(tools)} commands=${Boolean(commands)} llm=${Boolean(llm)} defaultModel=${Boolean(defaultModel)}`)
   if (commands && typeof commands.register === 'function') {
     const disposer = commands.register({
