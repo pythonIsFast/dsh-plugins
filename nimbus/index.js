@@ -62,6 +62,9 @@ export function apply(ctx, config = {}) {
   const logFile = join(runtimeDir(), 'daemon.log')
   let daemonChild = null
   let startedAt = 0
+  // Once per plugin lifetime, not per request: the missing Wayland capabilities
+  // are a property of the session, not of the instruction.
+  let waylandNoticeLogged = false
 
   // The plugin runs inside DSH, whose stderr is not where a user looks; keep a
   // small log next to the daemon's for planner and lifecycle diagnosis.
@@ -78,14 +81,53 @@ export function apply(ctx, config = {}) {
     return ipcRequest(socketFile, { type: 'status' }, { timeout })
   }
 
+  /**
+   * The optional Wayland input layer (`lib/uinput.mjs`).
+   *
+   * Loaded lazily and tolerantly: on X11 typing goes through xdotool and the
+   * module may be absent, which must not keep the plugin from loading.
+   */
+  async function inputModule() {
+    try { return await import('./lib/uinput.mjs') } catch { return null }
+  }
+
+  /**
+   * What this session can do.
+   *
+   * Typing and clicking work on Wayland through uinput; window control and
+   * screenshots stay X11-only until the GNOME helper extension answers D-Bus.
+   */
+  async function capabilities() {
+    const session = sessionType()
+    const uinput = await inputModule()
+    let inputBackend = process.env.NIMBUS_INPUT_BACKEND || null
+    if (!inputBackend) {
+      try { inputBackend = uinput?.detectInputBackend?.() ?? null } catch { inputBackend = null }
+    }
+    // 'none' means nothing usable was found; report it as "no backend" so the
+    // daemon log and the status output stay honest instead of naming a backend.
+    if (inputBackend === 'none') inputBackend = null
+    if (!inputBackend && session === 'x11') inputBackend = 'xdotool'
+    return {
+      sessionType: session,
+      inputBackend,
+      windows: session === 'x11',
+      screenshots: session === 'x11',
+    }
+  }
+
   /** Start the daemon unless one is already answering on this display. */
   async function ensureDaemon() {
     const probe = await daemonStatus(500)
     if (probe?.type === 'status') return { running: true, status: probe, started: false }
-    if (sessionType() !== 'x11') {
-      return { running: false, reason: `session type is ${sessionType()}, Nimbus needs X11` }
-    }
     if (!existsSync(CLI)) return { running: false, reason: `missing ${CLI}` }
+    const caps = await capabilities()
+    if (caps.sessionType !== 'x11' && !waylandNoticeLogged) {
+      waylandNoticeLogged = true
+      log(`session type is ${caps.sessionType}: typing and clicking use `
+        + `${caps.inputBackend ?? 'no input backend (see docs/WAYLAND.md)'}; `
+        + 'window focus and screenshots need the GNOME helper extension')
+    }
     try { mkdirSync(runtimeDir(), { recursive: true }) } catch { /* exists */ }
     const out = openSync(logFile, 'a')
     daemonChild = spawn(process.execPath, [CLI, 'serve',
@@ -97,6 +139,7 @@ export function apply(ctx, config = {}) {
       '--planner', String(options.planner),
       '--vision', String(options.vision),
       '--vision-width', String(options.visionWidth),
+      ...(caps.inputBackend ? ['--input-backend', caps.inputBackend] : []),
       ...(options.browserCommand ? ['--browser-command', options.browserCommand] : []),
     ], {
       detached: false,
@@ -305,6 +348,7 @@ export function apply(ctx, config = {}) {
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
       },
       async execute() {
+        const capabilitiesResult = await capabilities()
         const reply = await daemonStatus(1500)
         if (reply?.type !== 'status') {
           const ensured = await ensureDaemon()
@@ -313,10 +357,12 @@ export function apply(ctx, config = {}) {
             socket: socketFile,
             display,
             options,
+            capabilities: capabilitiesResult,
             reason: ensured.reason ?? null,
           }
         }
-        return { running: true, socket: socketFile, options, ...reply }
+        return { running: true, socket: socketFile, options, ...reply,
+          capabilities: capabilitiesResult }
       },
     }
 

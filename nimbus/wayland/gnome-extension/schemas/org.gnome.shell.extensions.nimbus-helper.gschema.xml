@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.nimbus-helper"
+          path="/org/gnome/shell/extensions/nimbus-helper/">
+    <key name="toggle-nimbus" type="as">
+      <default>['&lt;Super&gt;&lt;Shift&gt;n']</default>
+      <summary>Toggle Nimbus</summary>
+      <description>
+        Accelerator that makes the extension emit the D-Bus signal
+        org.nimbus.Helper1.Toggle. The agent plugin listens for that signal
+        instead of grabbing the key globally.
+      </description>
+    </key>
+  </schema>
+</schemalist>

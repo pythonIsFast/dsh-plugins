@@ -5,6 +5,7 @@
  *   nimbus serve     engine + overlay daemon (hotkey, voice, IPC)
  *   nimbus run       execute one instruction without a daemon
  *   nimbus send      push one protocol message to a running daemon
+ *   nimbus toggle    flip the daemon's listening state (keyboard shortcut)
  *   nimbus overlay   run only the overlay process
  *   nimbus status    report daemon state and configuration
  *   nimbus stop      cancel whatever is running
@@ -74,6 +75,17 @@ function daemonSocket(targetDisplay) {
 const log = (line) => {
   if (options.quiet) return
   process.stderr.write(`[nimbus] ${line}\n`)
+}
+
+/**
+ * The optional Wayland input layer.
+ *
+ * It is imported lazily and tolerantly: on X11 typing goes through xdotool and
+ * the module may be absent, and `doctor` must never crash over a missing
+ * backend. Returns null when the module is not installed (yet).
+ */
+async function inputModule() {
+  try { return await import('../lib/uinput.mjs') } catch { return null }
 }
 
 function asrPython() {
@@ -178,8 +190,17 @@ async function commandServe() {
   let plannerSeq = 0
   let lastPlanner = null
   const session = sessionType()
-  if (session !== 'x11') {
-    log(`warning: session type is "${session}"; the driver needs X11`)
+  // Wayland input goes through /dev/uinput, passed in by the plugin as
+  // --input-backend. What is genuinely missing there is window control and
+  // screenshots, which only the GNOME helper extension can provide.
+  const inputBackend = options['input-backend'] ?? process.env.NIMBUS_INPUT_BACKEND ?? null
+  if (session === 'x11') {
+    if (inputBackend) log(`input backend: ${inputBackend}`)
+  } else {
+    log(`session type is "${session}": typing and clicking need an input backend `
+      + `(${inputBackend ?? 'none detected'}), see docs/WAYLAND.md`)
+    log('wayland: window focus and screenshots need the GNOME helper extension; '
+      + 'the overlay is not guaranteed to stay above every window')
   }
 
   let shuttingDown = false
@@ -283,6 +304,21 @@ async function commandServe() {
           restorePlayback()
           broadcast({ type: 'hide' })
           reply({ type: 'ok' })
+          break
+        case 'toggle':
+          // One message for the keyboard-shortcut path: flip listening on or off.
+          listening = !listening
+          if (listening) {
+            startAsr()
+            // "arming" until the worker really streams, see the ASR handler
+            broadcast({ type: 'open', state: asrStreaming ? 'listening' : 'arming',
+                        transcript: '' })
+          } else {
+            stopAsr()
+            restorePlayback()
+            broadcast({ type: 'hide' })
+          }
+          reply({ type: 'ok', listening })
           break
         case 'listen-stop':
           // The overlay owns its own visibility; broadcasting a state here used to
@@ -825,6 +861,24 @@ async function commandStatus() {
   return reply.ok === false ? 1 : 0
 }
 
+/**
+ * Flip the daemon's listening state.
+ *
+ * Meant to be bound to a GNOME custom keyboard shortcut
+ * (Settings -> Keyboard -> Keyboard Shortcuts -> Custom Shortcuts -> `nimbus toggle`).
+ * A shortcut must never start a second daemon, so a daemon that does not
+ * answer is reported instead of being spawned here.
+ */
+async function commandToggle() {
+  const reply = await ipcRequest(socketFile, { type: 'toggle' }, { timeout: 2000 })
+  if (!reply || reply.ok === false) {
+    process.stderr.write('daemon not running: start it with nimbus serve\n')
+    return 1
+  }
+  process.stdout.write(`${reply.listening ? 'listening' : 'idle'}\n`)
+  return 0
+}
+
 async function commandStop() {
   const reply = await ipcRequest(socketFile, { type: 'cancel', reason: 'cli' }, { timeout: 1500 })
   process.stdout.write(`${JSON.stringify(reply)}\n`)
@@ -855,6 +909,8 @@ async function commandAsr() {
 
 async function commandDoctor() {
   const checks = []
+  const session = sessionType()
+  const uinput = await inputModule()
   const check = async (label, fn) => {
     try {
       const detail = await fn()
@@ -863,12 +919,25 @@ async function commandDoctor() {
       checks.push({ label, ok: false, detail: error.message })
     }
   }
-  await check('display is X11', async () => {
-    const type = sessionType()
-    if (type !== 'x11') throw new Error(`session type is ${type}`)
-    return `${display} (${type})`
+  // Wayland is not a failure any more: input works through uinput, and window
+  // control plus screenshots are an optional extension on top.
+  await check('display + input backend', async () => {
+    if (session === 'x11') return `${display} (x11)`
+    if (!uinput?.detectInputBackend) {
+      return `${session}: lib/uinput.mjs missing, typing and clicking unavailable`
+    }
+    const backend = uinput.detectInputBackend()
+    if (!backend || backend === 'none') {
+      return `${session}: no input backend found; install dotool or ydotool `
+        + 'and the udev rule (docs/WAYLAND.md)'
+    }
+    let described = String(backend)
+    try { described = uinput.describeBackend?.(backend) ?? described } catch { /* keep name */ }
+    return `${session} · input: ${described} · windows/screenshots need the GNOME extension `
+      + '(docs/WAYLAND.md)'
   })
   await check('xdotool', async () => {
+    if (session !== 'x11') return 'not used on Wayland (input backend instead)'
     const result = await import('../lib/driver.mjs').then((mod) => mod.run('sh', ['-lc', 'command -v xdotool']))
     if (result.code !== 0) throw new Error('xdotool not on PATH')
     return result.stdout.trim()
@@ -898,6 +967,10 @@ async function commandDoctor() {
         : ' · whisper missing, using the vosk text')
   })
   await check('screenshots (vision)', async () => {
+    if (session !== 'x11') {
+      return `${session}: needs the GNOME extension (org.nimbus.Helper1); `
+        + 'the planner works without pictures'
+    }
     const result = await import('../lib/driver.mjs').then((mod) =>
       mod.run('sh', ['-lc', 'command -v import']))
     if (result.code !== 0) {
@@ -926,6 +999,7 @@ const handlers = {
   serve: commandServe,
   send: commandSend,
   status: commandStatus,
+  toggle: commandToggle,
   ask: commandAsk,
   stop: commandStop,
   overlay: commandOverlay,
@@ -943,6 +1017,7 @@ const handlers = {
   run       execute one instruction without a daemon
   send      send one IPC message to a running daemon
   status    report daemon state
+  toggle    flip listening on/off in the running daemon (for a keyboard shortcut)
   stop      cancel the running instruction
   overlay   run only the overlay (supports --demo listening|acting|say|cursor)
   asr       transcribe a WAV (--file X) or list models (--list)

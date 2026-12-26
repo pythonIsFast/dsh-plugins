@@ -27,7 +27,7 @@ desktop stays exactly as you left it.
 
 | Item | Why |
 |---|---|
-| X11 session (`XDG_SESSION_TYPE=x11`) | The driver types and clicks through XTEST, and the overlay needs X11 window control. Wayland sessions are not supported |
+| X11 session, or Wayland with `uinput` | Typing and clicking go through XTEST on X11 and through `/dev/uinput` on Wayland. Window control and screenshots additionally need the GNOME helper extension - see [`docs/WAYLAND.md`](docs/WAYLAND.md) |
 | `xdotool` | All input and window handling (`sudo apt install xdotool`) |
 | ImageMagick (`import`) | Screenshot for the vision planner (`sudo apt install imagemagick`). Without it the planner works from text only |
 | Python 3 + PyGObject + GTK 3 | The overlay process (`sudo apt install python3-gi gir1.2-gtk-3.0`) |
@@ -194,10 +194,11 @@ tail -f "${XDG_RUNTIME_DIR:-$HOME/.cache}/nimbus/daemon.log"
 
 Read this before judging the result; it is the complete list of what is missing.
 
-1. **X11 only.** A native Wayland session has no XTEST and no global window
-   control. X11 windows inside a Wayland session (Xwayland) are also not
-   addressed correctly, because window activation goes through the Wayland
-   compositor.
+1. **Wayland is second class.** Typing and clicking work there through
+   `/dev/uinput`, but window focus and screenshots need the GNOME helper
+   extension, the overlay is not guaranteed to stay above every window, and
+   Xwayland windows are only addressed approximately. Setup and the full list:
+   [`docs/WAYLAND.md`](docs/WAYLAND.md).
 2. **The model sees pixels, not the DOM.** The planner gets a screenshot, so it
    can point at a button and click it - but it cannot read hidden structure:
    form filling still walks the Tab order and submits with `Enter`, a page that
@@ -284,10 +285,11 @@ voice scenario; `scripts/setup-asr.sh` creates the same environment.
 |---|---|
 | `index.js` | host plugin: tools, `/nimbus` command, daemon lifecycle |
 | `lib/engine.mjs`, `lib/driver.mjs`, `lib/ipc.mjs` | planner, X11 driver, socket protocol |
-| `bin/nimbus.mjs` | CLI and daemon (`serve`, `run`, `send`, `status`, `stop`, `asr`, `doctor`) |
+| `bin/nimbus.mjs` | CLI and daemon (`serve`, `run`, `send`, `status`, `toggle`, `stop`, `asr`, `doctor`) |
 | `overlay/overlay.py`, `overlay/asr.py` | GTK3 overlay and the offline recogniser |
 | `test/` | Xephyr acceptance harness, fixtures, results |
 | `docs/` | architecture and the bundle's detail page |
+| `docs/WAYLAND.md` | what works under Wayland, and the setup steps |
 | `scripts/` | `install.sh`, `setup-asr.sh` |
 
 ## Credits

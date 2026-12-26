@@ -1,0 +1,373 @@
+/**
+ * Input backends for Nimbus.
+ *
+ * Linux offers two doors for synthetic input:
+ * - X11 with XTest (`xdotool`), which reaches every X client of one display.
+ * - uinput, a kernel-level virtual keyboard and pointer (`dotool`, `ydotool`).
+ *
+ * A Wayland compositor has no global input injection API by design, so a
+ * Wayland client can only be served by uinput tools. Both families are wrapped
+ * here behind one interface; every method reports `{ok, detail}` and never
+ * throws, because a missing daemon must fail one step, not the whole plan.
+ *
+ * The module deliberately depends on nothing inside the project (it repeats the
+ * session-type rule of `driver.sessionType()`) so it stays importable on its own.
+ */
+
+import { spawn } from 'node:child_process'
+import { accessSync, constants, existsSync } from 'node:fs'
+import { delimiter, join } from 'node:path'
+
+/** Every backend name this module understands, in preference order per session. */
+export const INPUT_BACKENDS = ['xtest', 'ydotool', 'dotool', 'none']
+
+/** Same rule as `driver.sessionType()`, kept local so this file imports no module. */
+function sessionKind() {
+  if (process.env.XDG_SESSION_TYPE) return process.env.XDG_SESSION_TYPE
+  return process.env.WAYLAND_DISPLAY ? 'wayland' : 'x11'
+}
+
+/**
+ * Absolute path of an executable on `$PATH`, or null.
+ *
+ * Resolved with `fs.accessSync` instead of `command -v`: detection must not
+ * spawn a process, and it has to be cheap enough to run inside `doctor`.
+ */
+export function executableOnPath(name) {
+  for (const dir of (process.env.PATH || '').split(delimiter)) {
+    if (!dir) continue
+    const candidate = join(dir, name)
+    try {
+      accessSync(candidate, constants.X_OK)
+      return candidate
+    } catch { /* not here, keep looking */ }
+  }
+  return null
+}
+
+/**
+ * Pick the input backend for this session.
+ *
+ * `NIMBUS_INPUT_BACKEND` overrides detection (useful for a Wayland session that
+ * has a working XWayland, or for testing on a machine without uinput); an
+ * unknown value is ignored rather than silently produced, so a typo cannot hide
+ * behind a working default.
+ */
+export function detectInputBackend(session = sessionKind()) {
+  const override = String(process.env.NIMBUS_INPUT_BACKEND ?? '').trim().toLowerCase()
+  if (INPUT_BACKENDS.includes(override)) return override
+  if (session === 'x11') return 'xtest'
+  if (executableOnPath('dotool')) return 'dotool'
+  if (executableOnPath('ydotool')) return 'ydotool'
+  return 'none'
+}
+
+/** One line for `doctor`: what the backend is and what it needs. */
+export function describeBackend(name) {
+  if (name === 'xtest') return 'xtest (xdotool, X11)'
+  if (name === 'dotool') return 'dotool (uinput, Wayland)'
+  if (name === 'ydotool') {
+    // ydotool is only a client; without ydotoold even a correct binary fails.
+    const socket = process.env.YDOTOOL_SOCKET || '/tmp/.ydotool_socket'
+    return `ydotool (uinput, Wayland)${existsSync(socket) ? '' : ` · no daemon at ${socket}`}`
+  }
+  if (name === 'none') return 'none (install dotool or ydotool)'
+  return `unknown backend "${name}" (expected ${INPUT_BACKENDS.join(', ')})`
+}
+
+// --------------------------------------------------------------------------- //
+// Tool plumbing
+// --------------------------------------------------------------------------- //
+
+/** Run one external tool to completion; resolves with code and output, never rejects. */
+function execTool(command, args, { input, timeout = 8000 } = {}) {
+  return new Promise((resolve) => {
+    let child
+    try {
+      child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+    } catch (error) {
+      resolve({ code: 127, stdout: '', stderr: String(error.message) })
+      return
+    }
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(result)
+    }
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch { /* already gone */ }
+      finish({ code: 124, stdout, stderr: `${stderr}\n[timeout after ${timeout}ms]` })
+    }, timeout)
+    child.stdout.on('data', (chunk) => { stdout += chunk })
+    child.stderr.on('data', (chunk) => { stderr += chunk })
+    child.on('error', (error) => finish({ code: 127, stdout, stderr: String(error.message) }))
+    child.on('close', (code) => finish({ code: code ?? 0, stdout, stderr }))
+    // `input` is the whole command stream for dotool and the typed text for ydotool.
+    child.stdin.on('error', () => { /* the tool may exit before reading stdin */ })
+    child.stdin.end(input ?? '')
+  })
+}
+
+/** Flatten a tool result into the `{ok, detail}` shape every method returns. */
+function verdict(result, detail) {
+  if (result.code === 0) return { ok: true, detail }
+  const message = result.stderr.trim() || result.stdout.trim() || `exit ${result.code}`
+  return { ok: false, detail: message }
+}
+
+/** Clamp a scroll amount to a sane number of wheel clicks. */
+function wheelSteps(amount) {
+  return Math.max(1, Math.min(20, Math.round(Math.abs(Number(amount) || 0))))
+}
+
+// --------------------------------------------------------------------------- //
+// ydotool: keycodes, because the tool speaks Linux input event codes
+// --------------------------------------------------------------------------- //
+
+/**
+ * Modifiers and keys Nimbus actually reaches for, mapped to Linux keycodes
+ * (`/usr/include/linux/input-event-codes.h`). ydotool accepts no key names, so
+ * anything outside this table is refused with the missing name in the message.
+ */
+const YDOTOOL_KEYCODES = {
+  ctrl: 29, control: 29, alt: 56, shift: 42, super: 125, meta: 125, win: 125,
+  return: 28, enter: 28, escape: 1, esc: 1, tab: 15, backspace: 14, delete: 111,
+  space: 57, up: 103, down: 108, left: 105, right: 106,
+  home: 102, end: 107, pageup: 104, pagedown: 109,
+  xf86audiolowervolume: 114, xf86audioraisevolume: 115, xf86audiomute: 113,
+  a: 30, b: 48, c: 46, d: 32, e: 18, f: 33, g: 34, h: 35, i: 23, j: 36,
+  k: 37, l: 38, m: 50, n: 49, o: 24, p: 25, q: 16, r: 19, s: 31, t: 20,
+  u: 22, v: 47, w: 17, x: 45, y: 21, z: 44,
+  0: 11, 1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 7, 7: 8, 8: 9, 9: 10,
+}
+
+/** Keycode for one element of a combination, or a message explaining the gap. */
+function ydotoolKeycode(part) {
+  const code = YDOTOOL_KEYCODES[part.trim().toLowerCase()]
+  if (code === undefined) return { error: `ydotool: no keycode mapped for "${part}"` }
+  return { code }
+}
+
+/**
+ * `ydotool key` arguments for "ctrl+shift+t": modifiers and key are pressed in
+ * order and released in reverse, which is what a real chord looks like.
+ */
+function ydotoolKeyArgs(combination) {
+  const parts = String(combination).split('+').map((part) => part.trim()).filter(Boolean)
+  if (!parts.length) return { error: 'ydotool: empty key combination' }
+  const codes = []
+  for (const part of parts) {
+    const { code, error } = ydotoolKeycode(part)
+    if (error) return { error }
+    codes.push(code)
+  }
+  const args = ['key']
+  for (const code of codes) args.push(`${code}:1`)
+  for (const code of [...codes].reverse()) args.push(`${code}:0`)
+  return { args }
+}
+
+/** ydotool button codes: 0xC0 left, 0xC1 middle, 0xC2 right, 0xC4/0xC5 wheel. */
+const YDOTOOL_BUTTONS = { 1: '0xC0', 2: '0xC1', 3: '0xC2' }
+
+/** Type one line of text through ydotool's stdin, which avoids quoting problems. */
+async function ydotoolTypeLine(line) {
+  const result = await execTool('ydotool', ['type', '--file', '-'], { input: line })
+  return result.code === 0 ? null : (result.stderr.trim() || 'ydotool type failed')
+}
+
+/** ydotool backend: one short-lived client process per action. */
+function ydotoolInput() {
+  async function returnPress() {
+    const { args, error } = ydotoolKeyArgs('Return')
+    if (error) return error
+    const result = await execTool('ydotool', args)
+    return result.code === 0 ? null : (result.stderr.trim() || 'ydotool key failed')
+  }
+
+  return {
+    name: 'ydotool',
+
+    async typeText(text, { submit = false } = {}) {
+      const lines = String(text).split('\n')
+      let typed = 0
+      for (const [index, line] of lines.entries()) {
+        if (line.length) {
+          const failure = await ydotoolTypeLine(line)
+          if (failure) return { ok: false, detail: failure }
+          typed += line.length
+        }
+        // A newline in the text is a Return press in the target window.
+        if (index < lines.length - 1) {
+          const failure = await returnPress()
+          if (failure) return { ok: false, detail: failure }
+        }
+      }
+      if (submit) {
+        const failure = await returnPress()
+        if (failure) return { ok: false, detail: failure }
+      }
+      return { ok: true, detail: `${typed} characters via ydotool`, characters: typed }
+    },
+
+    async pressKey(combination, { repeat = 1 } = {}) {
+      const { args, error } = ydotoolKeyArgs(combination)
+      if (error) return { ok: false, detail: error }
+      for (let i = 0; i < Math.max(1, repeat); i += 1) {
+        const result = await execTool('ydotool', args)
+        if (result.code !== 0) return verdict(result, `ydotool key ${combination}`)
+      }
+      return { ok: true, detail: `key ${combination} via ydotool` }
+    },
+
+    async click(x, y, { button = 1 } = {}) {
+      const code = YDOTOOL_BUTTONS[button]
+      if (!code) return { ok: false, detail: `ydotool: unsupported mouse button ${button}` }
+      const moved = await execTool('ydotool',
+        ['mousemove', '--absolute', String(Math.round(x)), String(Math.round(y))])
+      if (moved.code !== 0) return verdict(moved, 'ydotool mousemove')
+      const clicked = await execTool('ydotool', ['click', code])
+      return verdict(clicked, `click ${button} at ${Math.round(x)},${Math.round(y)} via ydotool`)
+    },
+
+    async scroll(amount) {
+      const code = Number(amount) >= 0 ? '0xC4' : '0xC5'
+      const result = await execTool('ydotool', ['click', '--repeat', String(wheelSteps(amount)), code])
+      return verdict(result, `scroll ${Math.round(Number(amount) || 0)} via ydotool`)
+    },
+  }
+}
+
+// --------------------------------------------------------------------------- //
+// dotool: a command stream on stdin, with human key names
+// --------------------------------------------------------------------------- //
+
+/** dotool button names; the tool has no numeric buttons. */
+const DOTOOL_BUTTONS = { 1: 'left', 2: 'middle', 3: 'right' }
+
+/** Feed one command script to dotool and report its verdict. */
+async function dotoolRun(lines, detail) {
+  const result = await execTool('dotool', [], { input: `${lines.join('\n')}\n`, timeout: 12000 })
+  return verdict(result, detail)
+}
+
+/** dotool backend: one process per action, commands separated by newlines. */
+function dotoolInput() {
+  return {
+    name: 'dotool',
+
+    async typeText(text, { submit = false } = {}) {
+      // dotool reads one command per line, so a newline inside the text has to
+      // become an explicit Return instead of being part of the `type` argument.
+      const lines = String(text).split('\n')
+      const script = []
+      let typed = 0
+      for (const [index, line] of lines.entries()) {
+        if (line.length) {
+          script.push(`type ${line}`)
+          typed += line.length
+        }
+        if (index < lines.length - 1) script.push('key Return')
+      }
+      if (submit) script.push('key Return')
+      if (!script.length) return { ok: true, detail: '0 characters via dotool', characters: 0 }
+      const result = await dotoolRun(script, `${typed} characters via dotool`)
+      return result.ok ? { ...result, characters: typed } : result
+    },
+
+    async pressKey(combination) {
+      // dotool takes key names directly ("key ctrl+shift+t", "key Return").
+      return dotoolRun([`key ${combination}`], `key ${combination} via dotool`)
+    },
+
+    async click(x, y, { button = 1 } = {}) {
+      const name = DOTOOL_BUTTONS[button]
+      if (!name) return { ok: false, detail: `dotool: unsupported mouse button ${button}` }
+      const script = [
+        `mouseto ${Math.round(x)} ${Math.round(y)}`,
+        `click ${name}`,
+      ]
+      return dotoolRun(script, `click ${button} at ${Math.round(x)},${Math.round(y)} via dotool`)
+    },
+
+    async scroll(amount) {
+      const direction = Number(amount) >= 0 ? 'up' : 'down'
+      const script = Array.from({ length: wheelSteps(amount) }, () => `wheel ${direction}`)
+      return dotoolRun(script, `scroll ${Math.round(Number(amount) || 0)} via dotool`)
+    },
+  }
+}
+
+// --------------------------------------------------------------------------- //
+// XTest and the empty backend
+// --------------------------------------------------------------------------- //
+
+/** X11 backend, the same xdotool calls the driver has always made. */
+function xtestInput() {
+  return {
+    name: 'xtest',
+
+    async typeText(text, { submit = false } = {}) {
+      const value = String(text)
+      const result = await execTool('xdotool',
+        ['type', '--clearmodifiers', '--delay=0', '--', value])
+      if (result.code !== 0) return verdict(result, 'xdotool type')
+      if (submit) {
+        const enter = await execTool('xdotool', ['key', '--clearmodifiers', 'Return'])
+        if (enter.code !== 0) return verdict(enter, 'xdotool key Return')
+      }
+      return { ok: true, detail: `${value.length} characters via xdotool`, characters: value.length }
+    },
+
+    async pressKey(combination, { repeat = 1 } = {}) {
+      const result = await execTool('xdotool',
+        ['key', '--clearmodifiers', '--repeat', String(Math.max(1, repeat)), String(combination)])
+      return verdict(result, `key ${combination} via xdotool`)
+    },
+
+    async click(x, y, { button = 1 } = {}) {
+      const result = await execTool('xdotool', ['mousemove', String(Math.round(x)),
+        String(Math.round(y)), 'click', String(button)])
+      return verdict(result, `click ${button} at ${Math.round(x)},${Math.round(y)} via xdotool`)
+    },
+
+    async scroll(amount) {
+      const button = Number(amount) >= 0 ? 5 : 4
+      const result = await execTool('xdotool',
+        ['click', '--repeat', String(wheelSteps(amount)), String(button)])
+      return verdict(result, `scroll ${Math.round(Number(amount) || 0)} via xdotool`)
+    },
+  }
+}
+
+/**
+ * The last resort: a session without an input path still plans and speaks, it
+ * just cannot touch keyboards. Every method explains what is missing, so the
+ * step executor can show that instead of a stack trace.
+ */
+function noneInput() {
+  // Async like the real backends, so `await` and `.catch()` behave the same.
+  const refusal = async () => ({
+    ok: false,
+    detail: 'no input backend: install dotool or ydotool for uinput, or set NIMBUS_INPUT_BACKEND',
+  })
+  return {
+    name: 'none',
+    typeText: refusal,
+    pressKey: refusal,
+    click: refusal,
+    scroll: refusal,
+  }
+}
+
+/** Wrap one backend behind the four methods the driver needs. */
+export function createInput(backend = detectInputBackend()) {
+  if (backend === 'ydotool') return ydotoolInput()
+  if (backend === 'dotool') return dotoolInput()
+  if (backend === 'xtest') return xtestInput()
+  return noneInput()
+}

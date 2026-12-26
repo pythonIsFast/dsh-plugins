@@ -1,0 +1,7 @@
+{
+  "uuid": "nimbus-helper@pythonIsFast",
+  "name": "Nimbus Helper",
+  "description": "Wayland helper for a desktop agent: lists and focuses windows, takes a PNG screenshot and emits a toggle signal over D-Bus.",
+  "shell-version": ["45", "46", "47"],
+  "session-modes": ["user"]
+}

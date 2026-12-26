@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process'
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createInput, detectInputBackend } from './uinput.mjs'
 
 /** Wall-clock milliseconds with sub-millisecond resolution. */
 export const now = () => Number(process.hrtime.bigint()) / 1e6
@@ -209,11 +210,44 @@ export async function waitForWindow({ className, name, pid, timeout = 6000 }) {
   return id ? id.trim() : null
 }
 
+// --------------------------------------------------------------------------- //
+// Input backend
+// --------------------------------------------------------------------------- //
+
+// Detected once and cached: the session type does not change while a daemon
+// runs, and probing $PATH on every keystroke would be waste.
+let cachedBackend = null
+let cachedInput = null
+
+/** The input backend in use: 'xtest' | 'ydotool' | 'dotool' | 'none'. */
+export function inputBackend() {
+  if (!cachedBackend) cachedBackend = detectInputBackend(sessionType())
+  return cachedBackend
+}
+
+/** Shared backend handle; lazily created so 'none' costs nothing until used. */
+function uinput() {
+  if (!cachedInput) cachedInput = createInput(inputBackend())
+  return cachedInput
+}
+
+/**
+ * Call one uinput method and reshape its `{ok, detail}` result like the xdotool
+ * functions: callers read `error` on failure and `characters` after typing.
+ */
+async function forward(method, ...args) {
+  const result = await uinput()[method](...args)
+  return { ...result, error: result.ok ? '' : result.detail }
+}
+
 /**
  * Type text through the X keyboard. Long or non-ASCII strings are chunked so a
  * single xdotool invocation never exceeds a sane argument length.
  */
 export async function typeText(text, { submit = false, delay = 0 } = {}) {
+  // X11 keeps the proven xdotool path below; a Wayland session has no XTest and
+  // goes through the uinput backend instead.
+  if (inputBackend() !== 'xtest') return forward('typeText', text, { submit })
   const chunks = []
   const limit = 240
   for (const line of String(text).split('\n')) {
@@ -233,17 +267,20 @@ export async function typeText(text, { submit = false, delay = 0 } = {}) {
 
 /** Press a key combination, e.g. "ctrl+a", "Return", "Tab". */
 export async function pressKey(combination, { repeat = 1 } = {}) {
+  if (inputBackend() !== 'xtest') return forward('pressKey', combination, { repeat })
   const result = await xdotool(['key', '--clearmodifiers', '--repeat', String(repeat), combination])
   return { ok: result.code === 0, error: result.stderr.trim() }
 }
 
 export async function click(x, y, { button = 1 } = {}) {
+  if (inputBackend() !== 'xtest') return forward('click', x, y, { button })
   const result = await xdotool(['mousemove', String(Math.round(x)), String(Math.round(y)),
     'click', String(button)])
   return { ok: result.code === 0 }
 }
 
 export async function scroll(amount) {
+  if (inputBackend() !== 'xtest') return forward('scroll', amount)
   const button = amount >= 0 ? 5 : 4
   const times = Math.max(1, Math.min(20, Math.round(Math.abs(amount))))
   const args = ['click', '--repeat', String(times), String(button)]
