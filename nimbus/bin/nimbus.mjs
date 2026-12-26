@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url'
 
 import { createEngine } from '../lib/engine.mjs'
 import { createIpcServer, ipcRequest } from '../lib/ipc.mjs'
-import { runtimeDir, sessionType, socketPath } from '../lib/driver.mjs'
+import { run, runtimeDir, sessionType, socketPath } from '../lib/driver.mjs'
 import { captureScreen, scaleClickPlan } from '../lib/vision.mjs'
 import { gdbusAvailable, helperStatus } from '../lib/wayland.mjs'
 
