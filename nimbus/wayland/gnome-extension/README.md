@@ -137,7 +137,7 @@ Kapsel in der Shell — ohne global key grabs, ohne X11-Fenster.
   erneut geändert haben (`addChrome`, `St.DrawingArea`, `get_surface_size()`,
   PangoCairo-Import).
 - Ob Transparenz, Glow und HiDPI-Skalierung auf echter Wayland-Hardware so
-  aussehen wie im Vorschaubild, ist offen: die Cairo-Fläche wird gegen die
+  aussehen wie im GTK-Overlay, ist offen: die Cairo-Fläche wird gegen die
   Skalierung des Monitors gerechnet (`get_surface_size()` / Akteursbreite),
   geprüft ist das bisher nur mit einem Test-Harness, nicht in der Sitzung.
 - Fehlt die Schrift `Inter`, zeichnet Pango mit der Systemschrift; das ändert
