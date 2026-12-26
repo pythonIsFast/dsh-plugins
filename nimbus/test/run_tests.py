@@ -51,6 +51,40 @@ FORM_VALUES = {
 }
 
 
+def write_fixture_apps() -> None:
+    """(Re)write the fixture .desktop entries for this checkout.
+
+    They must point at the absolute path of the editor in *this* clone, so they are
+    generated instead of committed - a committed copy would carry the author's path
+    into everyone else's checkout.
+    """
+    apps = FIXTURES / "share" / "applications"
+    apps.mkdir(parents=True, exist_ok=True)
+    editor = FIXTURES / "editor.py"
+    (apps / "nimbus-editor.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Nimbus editor\n"
+        "GenericName=Text Editor\n"
+        "Comment=Test editor owned by the virtual display\n"
+        f"Exec=/usr/bin/python3 {editor}\n"
+        "Icon=accessories-text-editor\n"
+        "Terminal=false\n"
+        "Categories=Utility;TextEditor;\n"
+        "StartupWMClass=nimbus-editor\n",
+        encoding="utf-8")
+    (apps / "nimbus-clock.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Nimbus clock\n"
+        "Comment=Test clock owned by the virtual display\n"
+        "Exec=/usr/bin/xclock -geometry 260x260+40+80\n"
+        "Icon=xclock\n"
+        "Terminal=false\n"
+        "Categories=Utility;\n"
+        "StartupWMClass=xclock\n",
+        encoding="utf-8")
+
 class Failure(Exception):
     """A scenario assertion failed."""
 
@@ -103,6 +137,7 @@ class Session:
             raise Failure("Xephyr did not come up")
         self.run(["xsetroot", "-solid", "#2f6fa8"])
         self.write("display ready")
+        write_fixture_apps()
 
         self.daemon_env = {
             **os.environ,
