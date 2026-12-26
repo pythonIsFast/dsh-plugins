@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Create your Nimbus account</title>
+<style>
+  :root {
+    --surface: #ffffff;
+    --page: #eef2f7;
+    --ink: #11161d;
+    --muted: #5b6575;
+    --line: #d3dae4;
+    --accent: #4c9bff;
+    --accent-ink: #ffffff;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--page);
+    color: var(--ink);
+    font-family: "DejaVu Sans", Cantarell, "Noto Sans", sans-serif;
+    font-size: 16px;
+    line-height: 1.45;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 36px 24px 64px;
+  }
+  main.card {
+    width: 640px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 36px 40px 32px;
+    box-shadow: 0 18px 44px rgba(17, 22, 29, 0.12);
+  }
+  h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: -0.2px; }
+  p.sub { margin: 0 0 26px; color: var(--muted); font-size: 15px; }
+  .field { margin-bottom: 18px; }
+  .field label {
+    display: block;
+    margin-bottom: 7px;
+    font-size: 14px;
+    font-weight: 600;
+    color: #2b3442;
+  }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 18px; }
+  input[type="text"], input[type="email"], select {
+    width: 100%;
+    height: 46px;
+    padding: 0 14px;
+    font: inherit;
+    font-size: 16px;
+    color: var(--ink);
+    background: #fbfcfe;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    outline: none;
+  }
+  input[type="text"]:focus, input[type="email"]:focus, select:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(76, 155, 255, 0.22);
+    background: #ffffff;
+  }
+  select {
+    appearance: none;
+    -webkit-appearance: none;
+    background-image: linear-gradient(45deg, transparent 50%, #5b6575 50%),
+                      linear-gradient(135deg, #5b6575 50%, transparent 50%);
+    background-position: calc(100% - 22px) 20px, calc(100% - 16px) 20px;
+    background-size: 6px 6px, 6px 6px;
+    background-repeat: no-repeat;
+  }
+  .check {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin: 6px 0 24px;
+    font-size: 14px;
+    color: #2b3442;
+  }
+  .check input { width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--accent); }
+  button {
+    width: 100%;
+    height: 50px;
+    font: inherit;
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--accent-ink);
+    background: var(--accent);
+    border: 0;
+    border-radius: 10px;
+    cursor: pointer;
+  }
+  button:hover { background: #3b86e6; }
+  button:focus { outline: 3px solid rgba(76, 155, 255, 0.45); outline-offset: 2px; }
+  .status {
+    margin: 22px 0 0;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 13px;
+    font-family: "DejaVu Sans Mono", "Noto Sans Mono", monospace;
+    word-break: break-word;
+  }
+  footer { margin-top: 14px; font-size: 13px; color: var(--muted); text-align: center; }
+</style>
+</head>
+<body>
+<main class="card">
+  <h1>Create your account</h1>
+  <p class="sub">Join Nimbus in under a minute &mdash; free while in beta.</p>
+
+  <form id="signup" novalidate>
+    <div class="grid">
+      <div class="field">
+        <label for="firstName">First name</label>
+        <input id="firstName" name="firstName" type="text" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="lastName">Last name</label>
+        <input id="lastName" name="lastName" type="text" autocomplete="off">
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="email">Email address</label>
+      <input id="email" name="email" type="email" autocomplete="off">
+    </div>
+
+    <div class="grid">
+      <div class="field">
+        <label for="city">City</label>
+        <input id="city" name="city" type="text" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="country">Country</label>
+        <select id="country" name="country">
+          <option value="">Select a country</option>
+          <option value="United States">United States</option>
+          <option value="United Kingdom">United Kingdom</option>
+          <option value="Germany">Germany</option>
+          <option value="France">France</option>
+          <option value="Canada">Canada</option>
+          <option value="Australia">Australia</option>
+          <option value="Other">Other</option>
+        </select>
+      </div>
+    </div>
+
+    <label class="check" for="terms">
+      <input id="terms" name="terms" type="checkbox">
+      <span>I accept the terms of service and the privacy policy.</span>
+    </label>
+
+    <button id="submit" type="submit">Create account</button>
+  </form>
+
+  <p id="status" class="status">Nothing submitted yet.</p>
+  <footer>Nimbus test fixture &mdash; no external resources.</footer>
+</main>
+
+<script>
+(function () {
+  "use strict";
+  var form = document.getElementById("signup");
+  var status = document.getElementById("status");
+  var submit = document.getElementById("submit");
+
+  // The submitted payload uses the spoken labels, which is what the voice
+  // instruction names: "fülle das Formular aus: Vorname: ...".
+  var LABELS = {
+    firstName: "Vorname",
+    lastName: "Nachname",
+    email: "E-Mail",
+    city: "Stadt",
+    country: "Land",
+    terms: "AGB"
+  };
+
+  function collect() {
+    var raw = {
+      firstName: document.getElementById("firstName").value,
+      lastName: document.getElementById("lastName").value,
+      email: document.getElementById("email").value,
+      city: document.getElementById("city").value,
+      country: document.getElementById("country").value,
+      terms: document.getElementById("terms").checked
+    };
+    var labelled = {};
+    Object.keys(raw).forEach(function (key) { labelled[LABELS[key]] = raw[key]; });
+    return labelled;
+  }
+
+  function showLive() {
+    status.textContent = "Draft: " + JSON.stringify(collect());
+  }
+
+  function submitNow() {
+    var payload = "SUBMITTED " + JSON.stringify(collect());
+    document.title = payload;
+    status.textContent = payload;
+    if (submit) { submit.blur(); }
+  }
+
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    submitNow();
+  });
+
+  // Enter submits from any text field. WebKitGTK does not perform implicit
+  // submission for this form, and most real sign-up forms handle Enter
+  // themselves anyway, so the fixture states the behaviour explicitly.
+  form.addEventListener("keydown", function (event) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      submitNow();
+    }
+  });
+
+  form.addEventListener("input", showLive);
+  form.addEventListener("change", showLive);
+})();
+</script>
+</body>
+</html>

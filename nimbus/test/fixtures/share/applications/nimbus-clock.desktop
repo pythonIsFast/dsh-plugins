@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Nimbus clock
+Comment=Test clock owned by the virtual display
+Exec=/usr/bin/xclock -geometry 260x260+40+80
+Icon=xclock
+Terminal=false
+Categories=Utility;
+StartupWMClass=xclock

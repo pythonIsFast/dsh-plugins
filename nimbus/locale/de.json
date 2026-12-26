@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Nimbus",
+    "description": "Steuert den Linux/X11-Desktop auf eine getippte oder gesprochene Anweisung hin und zeigt jeden Schritt in einem Overlay über allen Fenstern; Start mit Super+Shift+space, Stopp mit zweimal Escape.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nimbus local search</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: #eef2f7;
+    color: #11161d;
+    font-family: "DejaVu Sans", Cantarell, "Noto Sans", sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 70px 24px;
+  }
+  .logo {
+    font-size: 40px;
+    font-weight: 800;
+    letter-spacing: -1px;
+    color: #2b3442;
+    margin-bottom: 8px;
+  }
+  .logo span { color: #4c9bff; }
+  .tagline { color: #5b6575; margin-bottom: 30px; font-size: 15px; }
+  form {
+    width: 660px;
+    display: flex;
+    gap: 12px;
+    background: #fff;
+    border: 1px solid #d3dae4;
+    border-radius: 999px;
+    padding: 8px 8px 8px 22px;
+    box-shadow: 0 14px 34px rgba(17, 22, 29, 0.10);
+  }
+  input[type="search"] {
+    flex: 1;
+    border: 0;
+    outline: none;
+    font: inherit;
+    font-size: 17px;
+    background: transparent;
+    color: #11161d;
+  }
+  button {
+    font: inherit;
+    font-size: 15px;
+    font-weight: 700;
+    color: #fff;
+    background: #4c9bff;
+    border: 0;
+    border-radius: 999px;
+    padding: 0 26px;
+    height: 46px;
+    cursor: pointer;
+  }
+  button:hover { background: #3b86e6; }
+  .hint { margin-top: 18px; color: #8a94a6; font-size: 13px; }
+  .result {
+    margin-top: 40px;
+    width: 660px;
+    background: #fff;
+    border: 1px solid #d3dae4;
+    border-radius: 14px;
+    padding: 22px 26px;
+    color: #5b6575;
+    font-family: "DejaVu Sans Mono", "Noto Sans Mono", monospace;
+    font-size: 13px;
+    word-break: break-word;
+  }
+</style>
+</head>
+<body>
+  <div class="logo">sky<span>search</span></div>
+  <p class="tagline">Local, offline search target for the Nimbus test harness.</p>
+
+  <form id="search" role="search">
+    <input id="q" name="q" type="search" autocomplete="off" autofocus
+           placeholder="Search the web">
+    <button id="go" type="submit">Search</button>
+  </form>
+
+  <p class="hint">The page title becomes <code>SEARCHED &lt;query&gt;</code> after a search.</p>
+  <div class="result" id="result">No query yet.</div>
+
+<script>
+(function () {
+  "use strict";
+  var form = document.getElementById("search");
+  var input = document.getElementById("q");
+  var result = document.getElementById("result");
+
+  function search(query) {
+    var q = (query || "").trim();
+    document.title = "SEARCHED " + q;
+    result.textContent = "SEARCHED " + q;
+  }
+
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    search(input.value);
+  });
+
+  // "?q=<query>" makes the page usable as a search result target.
+  var initial = new URLSearchParams(window.location.search).get("q");
+  if (initial) {
+    input.value = initial;
+    search(initial);
+  }
+
+  function focusBox() {
+    if (input) { input.focus(); }
+  }
+  document.addEventListener("DOMContentLoaded", focusBox);
+  window.addEventListener("load", focusBox);
+  focusBox();
+})();
+</script>
+</body>
+</html>

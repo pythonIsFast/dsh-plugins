@@ -1,0 +1,962 @@
+#!/usr/bin/env node
+/**
+ * Nimbus command line.
+ *
+ *   nimbus serve     engine + overlay daemon (hotkey, voice, IPC)
+ *   nimbus run       execute one instruction without a daemon
+ *   nimbus send      push one protocol message to a running daemon
+ *   nimbus overlay   run only the overlay process
+ *   nimbus status    report daemon state and configuration
+ *   nimbus stop      cancel whatever is running
+ *   nimbus asr       transcribe one WAV file, or list installed speech models
+ *   nimbus doctor    check the machine prerequisites
+ *
+ * `serve` is what the DSH plugin starts. Everything it does goes through the
+ * same engine the tests measure, so the reported milliseconds are the product's.
+ */
+
+import { spawn } from 'node:child_process'
+import { existsSync, mkdirSync, openSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
+
+import { createEngine } from '../lib/engine.mjs'
+import { createIpcServer, ipcRequest } from '../lib/ipc.mjs'
+import { runtimeDir, sessionType, socketPath } from '../lib/driver.mjs'
+import { captureScreen, scaleClickPlan } from '../lib/vision.mjs'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const ROOT = resolve(HERE, '..')
+const OVERLAY = join(ROOT, 'overlay', 'overlay.py')
+const ASR = join(ROOT, 'overlay', 'asr.py')
+
+// Below this mean word confidence the transcript is treated as "not understood"
+// instead of being planned: a wrong action is worse than asking again. Clean
+// fixture audio scores 0.88-0.94 with the small model, the Bluetooth headset's
+// microphone around 0.5-0.7.
+const LOW_CONFIDENCE = 0.45
+
+const argv = process.argv.slice(2)
+const command = argv[0] ?? 'status'
+
+const BOOLEAN_FLAGS = new Set(['json', 'quiet', 'list', 'opaque', 'no-grab', 'replace',
+  'no-overlay', 'help', 'online'])
+
+/** `--flag`, `--flag value` and `--flag=value`; positionals keep their order. */
+function parseArgs(list) {
+  const options = { _: [] }
+  for (let i = 0; i < list.length; i += 1) {
+    const token = list[i]
+    if (!token.startsWith('--')) { options._.push(token); continue }
+    const body = token.slice(2)
+    const eq = body.indexOf('=')
+    if (eq > 0) { options[body.slice(0, eq)] = body.slice(eq + 1); continue }
+    const next = list[i + 1]
+    if (BOOLEAN_FLAGS.has(body) || next === undefined || next.startsWith('--')) {
+      options[body] = true
+    } else {
+      options[body] = next
+      i += 1
+    }
+  }
+  return options
+}
+
+const options = parseArgs(argv.slice(1))
+const display = options.display ?? process.env.DISPLAY ?? ':0'
+const socketFile = options.socket ?? daemonSocket(display)
+
+function daemonSocket(targetDisplay) {
+  return socketPath(targetDisplay)
+}
+
+const log = (line) => {
+  if (options.quiet) return
+  process.stderr.write(`[nimbus] ${line}\n`)
+}
+
+function asrPython() {
+  if (process.env.NIMBUS_ASR_PYTHON) return process.env.NIMBUS_ASR_PYTHON
+  const venv = join(process.env.HOME ?? '', '.local', 'share', 'nimbus', 'venv', 'bin', 'python')
+  return existsSync(venv) ? venv : 'python3'
+}
+
+function engineConfig() {
+  return {
+    cursorSpeed: Number(options['cursor-speed'] ?? 1),
+    language: options.language ?? 'de',
+    browserCommand: options['browser-command'] ?? '',
+    searchBaseUrl: options['search-base'] ?? '',
+  }
+}
+
+const exitCodeFor = (result) => {
+  if (result.cancelled) return 130
+  if (result.ok) return 0
+  if (result.intent === 'unsupported') return 2
+  return 3
+}
+
+/**
+ * One line for the overlay's status row.
+ *
+ * A model plan used to be described as "llm plan · <execution> ms", so a plan
+ * without steps read as "llm plan · 0 ms" - as if the model had answered in no
+ * time, when in fact it needed a second and decided not to act. Planning time and
+ * executed steps are separate facts and are reported separately.
+ */
+function describeResult(result) {
+  const executed = Math.round(result.totalMs ?? 0)
+  if (result.intent !== 'llm_plan') return `${result.intent.replace(/_/g, ' ')} · ${executed} ms`
+  const count = result.plannedCount ?? result.steps?.length ?? 0
+  const planned = result.plannedMs == null ? 'Plan' : `Plan ${Math.round(result.plannedMs)} ms`
+  if (!count) return `${planned} · keine Aktion`
+  return `${planned} · ${count} Schritt${count === 1 ? '' : 'e'} · ${executed} ms`
+}
+
+function summarize(result) {
+  const lines = []
+  const head = result.ok ? 'ok' : result.cancelled ? 'cancelled' : 'failed'
+  lines.push(`${head}  ${describeResult(result)}  "${result.instruction}"` +
+    (result.confidence == null ? ''
+      : `  (heard at ${Math.round(result.confidence * 100)} %)`))
+  if (result.say) lines.push(`  say: ${String(result.say).slice(0, 120)}`)
+  for (const step of result.steps) {
+    const mark = step.ok ? '·' : 'x'
+    lines.push(`  ${mark} ${String(Math.round(step.ms)).padStart(4)} ms  ${step.label}` +
+      (step.detail ? `  -> ${String(step.detail).slice(0, 90)}` : ''))
+  }
+  if (!result.ok && result.reason) lines.push(`  reason: ${result.reason}`)
+  return lines.join('\n')
+}
+
+// --------------------------------------------------------------------------- //
+// run: one instruction, no daemon
+// --------------------------------------------------------------------------- //
+
+async function commandRun() {
+  const instruction = options._.join(' ') || options.instruction
+  if (!instruction || instruction === true) {
+    process.stderr.write('usage: nimbus run "open the files app"\n')
+    return 1
+  }
+  const engine = createEngine({
+    display,
+    config: engineConfig(),
+    onStep: options.json ? undefined : (step) => {
+      if (step.status === 'ok') log(`${Math.round(step.ms)} ms  ${step.label}`)
+      else if (step.status === 'failed') log(`failed    ${step.label}`)
+    },
+  })
+  const result = await engine.execute(String(instruction))
+  if (options.json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+  else process.stdout.write(`${summarize(result)}\n`)
+  return exitCodeFor(result)
+}
+
+// --------------------------------------------------------------------------- //
+// serve: the daemon
+// --------------------------------------------------------------------------- //
+
+async function commandServe() {
+  const hotkey = options.hotkey ?? 'Alt+Shift+space'
+  const escapeDoubleMs = Number(options['escape-double-ms'] ?? 700)
+  const language = options.language ?? 'de'
+  const withOverlay = options['no-overlay'] !== true
+  const alwaysListen = options['always-listen'] !== 'false'
+  // Vision: the planner gets a downscaled screenshot of the whole screen, so it
+  // can point at things instead of asking which one is meant. Off with
+  // --vision false; the picture leaves the machine to the model provider.
+  const visionEnabled = options.vision !== 'false'
+  // Runtime flag owned by the switch and the hotkey; `alwaysListen` only decides
+  // whether the capsule starts switched on with DSH.
+  let listening = alwaysListen
+  const plannerMode = options.planner ?? 'llm'
+  const visionMaxWidth = Number(options['vision-width'] ?? 1600)
+  const plannerPeers = new Map()
+  let plannerSeq = 0
+  let lastPlanner = null
+  const session = sessionType()
+  if (session !== 'x11') {
+    log(`warning: session type is "${session}"; the driver needs X11`)
+  }
+
+  let shuttingDown = false
+  let overlayProcess = null
+  let overlayRestarts = 0
+  let asrProcess = null
+  let asrAvailable = true
+  let asrReason = null
+  let asrSilenceTimer = null
+  let asrStopping = false
+  // True while the worker is really delivering audio. "Listening" is announced
+  // only then, see the "streaming" branch of the ASR handler.
+  let asrStreaming = false
+  // Mean word confidence of the utterance currently being recognised.
+  let voiceConfidence = null
+  let busy = false
+  let lastResult = null
+  let activeHotkey = hotkey
+  let lastInstruction = ''
+  let voiceBuffer = ''
+  const queue = []
+
+  const engine = createEngine({
+    display,
+    config: { ...engineConfig(), language },
+    onEvent: (event) => {
+      if (event.type === 'step') {
+        if (event.status === 'running') broadcast({ type: 'state', state: 'acting' })
+        broadcast(event)
+      }
+    },
+  })
+
+  const TRACE = process.env.NIMBUS_TRACE_STATE === '1'
+  const trace = (direction, payload) => {
+    const interesting = payload.type === 'state' || payload.type === 'asr'
+      || payload.type === 'open'
+      || (direction === 'in' && ['cancel', 'listen-start', 'listen-stop', 'submit']
+        .includes(payload.type))
+    if (!interesting && !TRACE) return
+    const bits = [payload.type]
+    if (payload.state) bits.push(`state=${payload.state}`)
+    if (payload.reason) bits.push(`reason=${payload.reason}`)
+    if (payload.type === 'submit') bits.push(`text=${String(payload.state ?? '').slice(0, 40)}`)
+    log(`${direction === 'in' ? 'overlay ->' : 'daemon  ->'} ${bits.join(' ')}`)
+  }
+
+  const ipc = createIpcServer({
+    path: socketFile,
+    log,
+    onMessage: (message, reply, peer) => {
+      trace('in', { type: message.type, state: message.text ?? message.reason ?? message.state })
+      switch (message.type) {
+        case 'hello': {
+          if (message.role === 'planner') {
+            log(`planner connected (llm=${Boolean(message.capabilities?.llm)})`)
+            peer.role = 'planner'
+            peer.reply = reply
+            plannerPeers.set(peer, reply)
+            peer.socket?.once('close', () => {
+              plannerPeers.delete(peer)
+              log('planner disconnected')
+            })
+            reply({ type: 'planner-ready', mode: plannerMode })
+            break
+          }
+          log(`overlay connected pid=${message.pid ?? '?'} `
+            + `compositor=${message.capabilities?.compositor} hotkey=${message.hotkey ?? hotkey}`)
+          peer.role = 'overlay'
+          if (message.hotkey) activeHotkey = message.hotkey
+          if (message.hotkeyFallbackFrom) {
+            log(`hotkey ${message.hotkeyFallbackFrom} is owned by another client; `
+              + `using ${message.hotkey} instead`)
+          }
+          reply({ type: 'state', state: busy ? 'acting' : 'idle' })
+          break
+        }
+        case 'submit':
+          reply({ type: 'ok' })
+          runInstruction(String(message.text ?? ''), message.source ?? 'text')
+          break
+        case 'listen-start':
+          listening = true
+          startAsr()
+          // "arming" until the worker really streams, see the ASR handler
+          broadcast({ type: 'open', state: asrStreaming ? 'listening' : 'arming',
+                      transcript: '' })
+          reply({ type: 'ok' })
+          break
+        case 'on':
+          listening = true
+          startAsr()
+          // "arming" until the worker really streams, see the ASR handler
+          broadcast({ type: 'open', state: asrStreaming ? 'listening' : 'arming',
+                      transcript: '' })
+          reply({ type: 'ok' })
+          break
+        case 'off':
+          listening = false
+          stopAsr()
+          restorePlayback()
+          broadcast({ type: 'hide' })
+          reply({ type: 'ok' })
+          break
+        case 'listen-stop':
+          // The overlay owns its own visibility; broadcasting a state here used to
+          // reopen the capsule right after the user closed it.
+          stopAsr()
+          reply({ type: 'ok' })
+          break
+        case 'cancel':
+          cancelEverything(message.reason ?? 'cancel')
+          reply({ type: 'ok' })
+          if (listening) {
+            setTimeout(() => {
+              if (shuttingDown || busy) return
+              startAsr()
+              // "arming" until the worker really streams, see the ASR handler
+              broadcast({ type: 'open', state: asrStreaming ? 'listening' : 'arming',
+                          transcript: '' })
+            }, 700)
+          }
+          break
+        case 'run': {
+          const promise = runInstruction(String(message.text ?? ''), message.source ?? 'ipc')
+          promise.then((result) => reply({ type: 'result', result }))
+          break
+        }
+        case 'status':
+          reply({
+            type: 'status',
+            busy,
+            display,
+            socket: socketFile,
+            hotkey: activeHotkey,
+            hotkeyRequested: hotkey,
+            language,
+            overlay: Boolean(overlayProcess),
+            alwaysListen,
+            listening,
+            planner: { mode: plannerMode, connected: plannerPeers.size > 0, last: lastPlanner },
+            asr: { available: asrAvailable, running: Boolean(asrProcess), reason: asrReason },
+            last: lastResult ? {
+              instruction: lastResult.instruction,
+              intent: lastResult.intent,
+              ok: lastResult.ok,
+              cancelled: lastResult.cancelled ?? false,
+              totalMs: lastResult.totalMs,
+              reason: lastResult.reason ?? null,
+            } : null,
+          })
+          break
+        case 'say':
+          broadcast({ type: 'say', text: String(message.text ?? ''), ttlMs: message.ttlMs ?? 4500 })
+          reply({ type: 'ok' })
+          break
+        case 'annotate':
+          ipc.broadcast({ type: 'annotate', ...message, type: 'annotate' })
+          reply({ type: 'ok' })
+          break
+        case 'cursor':
+          ipc.broadcast({ type: 'cursor', x: message.x, y: message.y, kind: message.kind ?? 'move' })
+          reply({ type: 'ok' })
+          break
+        case 'hide':
+          ipc.broadcast({ type: 'hide' })
+          reply({ type: 'ok' })
+          break
+        case 'interpret': {
+          // Preview only: ask the planner what a sentence means, execute nothing.
+          const text = String(message.text ?? '')
+          const planPromise = plannerMode === 'llm'
+            ? askPlanner(text, { confidence: message.confidence ?? null,
+                                 engine: message.engine ?? null,
+                                 context: message.context ?? plannerContext(),
+                                 image: message.image
+                                   ? { data: Buffer.from(String(message.image.data ?? ''), 'base64'),
+                                       mediaType: message.image.mediaType ?? 'image/jpeg',
+                                       width: message.image.width, height: message.image.height }
+                                   : null,
+                                 screen: message.screen ?? null })
+            : Promise.resolve(null)
+          planPromise.then(
+            (plan) => reply({ type: 'plan-preview', text, plan }),
+            () => reply({ type: 'plan-preview', text, plan: null }),
+          )
+          break
+        }
+        case 'plan': {
+          const pending = plannerPending.get(message.id)
+          if (pending) {
+            plannerPending.delete(message.id)
+            clearTimeout(pending.timer)
+            pending.resolve(message.plan ?? null)
+          }
+          break
+        }
+        case 'shutdown':
+          reply({ type: 'ok' })
+          shutdown('requested')
+          break
+        default:
+          break
+      }
+    },
+  })
+
+  const broadcast = (message) => {
+    trace('out', { type: message.type, state: message.state, detail: message.detail })
+    ipc.broadcast(message)
+  }
+
+  const plannerPending = new Map()
+
+  /**
+   * What the model needs to resolve "es", "das", "dort".
+   *
+   * The focused window is not usable here - the capsule holds keyboard focus
+   * while listening - so the previous instruction and what it actually did serve
+   * as the context. Without it every sentence is planned in a vacuum and a
+   * follow-up ("lege es in den Warenkorb") gets a "which product?" back.
+   */
+  function plannerContext() {
+    if (!lastInstruction || !lastResult) return null
+    const labels = (lastResult.steps ?? []).map((step) => step.label).slice(0, 4)
+    return `vorheriger Auftrag: "${String(lastInstruction).slice(0, 140)}"`
+      + (labels.length
+        ? `; ausgeführt: ${labels.join('; ')}`
+        : '; dabei wurde nichts ausgeführt')
+  }
+
+  /**
+   * Ask the connected planner (the DSH plugin) what the sentence means.
+   *
+   * `confidence` is the recogniser's own mean word confidence. It travels with
+   * the sentence so the model can tell "the user wants something I did not
+   * understand" from "the microphone heard nonsense" and ask back instead of
+   * acting on a wrong sentence.
+   */
+  function askPlanner(text, { timeoutMs = 20000, confidence = null, asrEngine = null,
+                              context = null, image = null, screen = null } = {}) {
+    // Two plugin instances can be connected at once (one per open DSH session),
+    // and a reloaded plugin reconnects last, so the newest live peer is asked
+    // first and the next one only when it stays silent. Without this a stale
+    // instance answered with code that no longer matched the daemon.
+    const candidates = [...plannerPeers.entries()]
+      .filter(([peer]) => peer.role === 'planner' && peer.socket && !peer.socket.destroyed)
+      .reverse()
+    log(`askPlanner: ${plannerPeers.size} peer(s) known, asking ${candidates.length}`)
+    if (!candidates.length) return Promise.resolve(null)
+
+    const payload = (id) => ({ type: 'interpret', id, text,
+      ...(confidence === null ? {} : { confidence }),
+      ...(asrEngine === null ? {} : { engine: asrEngine }),
+      ...(context === null ? {} : { context }),
+      ...(image === null ? {} : {
+        image: { data: image.data.toString('base64'), mediaType: image.mediaType,
+                 width: image.width, height: image.height },
+        screen,
+      }),
+    })
+
+    const ask = (reply, index) => new Promise((resolve) => {
+      const id = `p${++plannerSeq}`
+      const started = Date.now()
+      // Later peers get the remaining time, never more than one full timeout.
+      const timer = setTimeout(() => {
+        plannerPending.delete(id)
+        log(`planner timed out (peer ${index + 1}/${candidates.length})`)
+        resolve(false)
+      }, timeoutMs)
+      plannerPending.set(id, {
+        timer,
+        resolve: (plan) => {
+          lastPlanner = { ms: Date.now() - started, ok: Boolean(plan) }
+          log(`planner answered in ${Date.now() - started} ms`)
+          resolve(plan)
+        },
+      })
+      const sent = reply(payload(id))
+      log(`askPlanner: interpret ${id} sent=${sent} to peer ${index + 1}`)
+      if (sent === false) {
+        plannerPending.delete(id)
+        clearTimeout(timer)
+        resolve(false)
+      }
+    })
+
+    const next = async (index) => {
+      if (index >= candidates.length) return null
+      const answer = await ask(candidates[index][1], index)
+      // false means "no answer at all"; a null plan is a real answer.
+      return answer === false ? next(index + 1) : answer
+    }
+    return next(0)
+  }
+
+  async function runInstruction(text, source, confidence = null, asrEngine = null) {
+    const instruction = String(text ?? '').trim()
+    if (!instruction) return { ok: false, reason: 'empty instruction', steps: [], totalMs: 0 }
+    if (busy) {
+      // Nimbus lets the user redirect mid-task: keep the newest instruction.
+      queue.push({ text: instruction, source })
+      return { ok: false, reason: 'queued', steps: [], totalMs: 0 }
+    }
+    // A transcript the recogniser itself does not trust is worse than no
+    // transcript: acting on it looks like Nimbus misunderstood the user. The
+    // threshold is calibrated for vosk's word confidence only - whisper reports
+    // exp(mean log probability), which sits far lower for perfectly good text, so
+    // gating whisper here rejected correct sentences ("asking back" at 0.39).
+    if (source === 'voice' && asrEngine !== 'whisper'
+        && confidence !== null && confidence < LOW_CONFIDENCE) {
+      const detail = `unsicher erkannt (${Math.round(confidence * 100)} %)`
+      log(`heard "${instruction}" at ${Math.round(confidence * 100)} % confidence - asking back`)
+      broadcast({ type: 'say', text: 'Das habe ich nicht sicher verstanden – sag es bitte noch einmal.',
+                  ttlMs: 6000 })
+      const result = { instruction, intent: 'unclear', ok: false, cancelled: false,
+                       reason: detail, steps: [], totalMs: 0, confidence }
+      lastResult = result
+      // Stay ready to listen: the worker keeps running, so the capsule must not
+      // fall back to "thinking" or a silent "ready" row.
+      ipc.broadcast({ type: 'state', state: asrStreaming ? 'listening' : 'arming',
+                      transcript: '', detail, ttlMs: 6000 })
+      return result
+    }
+    const context = plannerContext()
+    // Vision: "click the best offer" can only be answered when the model sees the
+    // page. The whole screen is captured, downscaled and sent with the sentence;
+    // the capsule is part of the picture and the prompt tells the model to ignore
+    // its own UI instead of hiding it (a flickering capsule is worse).
+    let shot = null
+    let geometry = null
+    if (visionEnabled && plannerMode === 'llm') {
+      geometry = await engine.geometry().catch(() => null)
+      shot = await captureScreen({ display, path: join(runtimeDir(), 'vision.jpg'),
+                                   maxWidth: visionMaxWidth })
+      if (!shot) log('vision: screenshot failed, planning without a picture')
+    }
+    busy = true
+    lastInstruction = instruction
+    broadcast({ type: 'open', state: 'thinking', transcript: instruction })
+    let result
+    try {
+      let plan = plannerMode === 'llm'
+        ? await askPlanner(instruction, { confidence, asrEngine, context, image: shot,
+                                          screen: geometry })
+        : null
+      if (plan && shot) plan = scaleClickPlan(plan, shot, geometry ?? await engine.geometry())
+      if (plan && (plan.steps?.length || plan.say)) {
+        result = await engine.executePlan(plan)
+        result.instruction = instruction
+        result.plannedMs = lastPlanner?.ms ?? null
+        result.plannedCount = plan.steps?.length ?? 0
+        result.confidence = confidence
+        if (plan.say) broadcast({ type: 'say', text: plan.say, ttlMs: 6000 })
+      } else {
+        if (plannerMode === 'llm') log('falling back to the local pattern planner')
+        result = await engine.execute(instruction)
+        result.confidence = confidence
+      }
+    } catch (error) {
+      // A crash in one instruction used to leave `busy` true forever and the
+      // capsule stuck, so every later sentence was queued and never ran.
+      log(`run failed: ${error?.message ?? error}`)
+      result = { instruction, intent: 'error', ok: false, cancelled: false,
+                 reason: error?.message ?? String(error), steps: [], totalMs: 0 }
+    } finally {
+      busy = false
+    }
+    lastResult = result
+    const detail = result.ok
+      ? describeResult(result)
+      : (result.cancelled ? 'Stopped' : (result.reason ?? 'failed'))
+    ipc.broadcast({
+      type: 'state',
+      state: result.ok ? 'done' : (result.cancelled ? 'cancelled' : 'error'),
+      transcript: instruction,
+      detail,
+      ttlMs: 5000,
+    })
+    broadcast({ type: 'say', text: result.ok ? detail : detail, ttlMs: 5000 })
+    if (queue.length && !result.cancelled) {
+      const next = queue.shift()
+      setTimeout(() => runInstruction(next.text, next.source), 30)
+    }
+    return result
+  }
+
+  function cancelEverything(reason) {
+    queue.length = 0
+    engine.cancel()
+    if (!listening) stopAsr()
+    broadcast({ type: 'state', state: 'cancelled', detail: 'Stopped' })
+    log(`cancelled (${reason})`)
+  }
+
+  /**
+   * Voice is not usable: say so once and switch the capsule to typing instead of
+   * leaving it "listening" forever, which is what made the next hotkey press look
+   * like a broken stop.
+   */
+  /** Give the headset its high-quality playback profile back. */
+  function restorePlayback() {
+    try {
+      const child = spawn(asrPython(), [ASR, '--restore-playback'],
+                          { stdio: 'ignore', detached: true })
+      child.unref()
+    } catch { /* pactl or the worker missing: nothing to restore */ }
+  }
+
+  function failVoice(reason) {
+    asrAvailable = false
+    asrReason = reason ?? 'speech unavailable'
+    log(`speech unavailable: ${asrReason}`)
+    broadcast({ type: 'asr', available: false, message: asrReason })
+    broadcast({ type: 'state', state: 'typing',
+                    detail: 'No microphone - type instead', ttlMs: 8000 })
+  }
+
+  function startAsr() {
+    if (asrProcess) return
+    asrStreaming = false
+    voiceConfidence = null
+    voiceBuffer = ''
+    clearTimeout(asrSilenceTimer)
+    // Long silence is a hint, not a failure: keep listening (you may still be
+    // thinking) and say what to check.
+    asrSilenceTimer = setTimeout(() => {
+      if (!asrProcess || voiceBuffer) return
+      log('no audio from the microphone for 10 s')
+      broadcast({ type: 'asr', available: true, message: 'no audio detected' })
+      broadcast({ type: 'say', text: 'No audio detected - check the microphone',
+                      ttlMs: 5000 })
+    }, 10000)
+    const python = asrPython()
+    asrProcess = spawn(python, [ASR, '--stream', '--continuous', '--lang', language], {
+      env: { ...process.env, DISPLAY: display },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    asrStopping = false
+    createInterface({ input: asrProcess.stdout }).on('line', (line) => {
+      let payload
+      try { payload = JSON.parse(line) } catch { return }
+      if (asrStopping && (payload.type === 'end' || payload.type === 'partial')) return
+      if (payload.type === 'level') {
+        if (payload.v > 0.02) {
+          if (asrSilenceTimer) {
+            clearTimeout(asrSilenceTimer)
+            asrSilenceTimer = null
+            log('microphone audio detected')
+          }
+        }
+        ipc.broadcast({ type: 'level', v: payload.v })
+      }
+      else if (payload.type === 'partial') {
+        broadcast({ type: 'state', state: 'listening', partial: payload.text })
+      } else if (payload.type === 'final') {
+        voiceBuffer = payload.text
+        voiceConfidence = payload.confidence ?? null
+        log(`heard so far${payload.engine === 'whisper' ? ' (whisper)' : ''}: `
+          + `"${payload.text}"` +
+          (voiceConfidence == null ? '' : ` (${Math.round(voiceConfidence * 100)} %)`))
+      } else if (payload.type === 'decoding') {
+        if (listening && !busy && !shuttingDown) {
+          broadcast({ type: 'open', state: 'decoding', transcript: '' })
+        }
+      } else if (payload.type === 'streaming') {
+        // The microphone is really recording now: only now may the capsule say
+        // "listening". Opening a Bluetooth headset takes up to two seconds and
+        // speech from that window never reaches the recogniser.
+        asrStreaming = true
+        log(`microphone streaming${payload.source ? ` (${payload.source})` : ''}`)
+        if (listening && !busy && !shuttingDown) {
+          broadcast({ type: 'open', state: 'listening', transcript: '' })
+        }
+      } else if (payload.type === 'ready') {
+        asrAvailable = true
+        asrReason = null
+        if (payload.source) log(`listening on ${payload.source}`)
+      } else if (payload.type === 'end') {
+        const text = (payload.text || voiceBuffer || '').trim()
+        if (text) log(`heard: "${text}"`)
+        const confidence = payload.confidence ?? voiceConfidence
+        const asrEngine = payload.engine ?? null
+        voiceBuffer = ''
+        voiceConfidence = null
+        clearTimeout(asrSilenceTimer)
+        if (text) {
+          runInstruction(text, 'voice', confidence, asrEngine).then(() => {
+            // after an utterance the capsule stays and listens again, as long as
+            // the user has it switched on
+            if (listening && !shuttingDown) {
+              startAsr()
+              broadcast({ type: 'open', state: asrStreaming ? 'listening' : 'arming',
+                          transcript: '' })
+            }
+          })
+        } else if (listening && !busy && !shuttingDown) {
+          // Silence, a cough or pure noise: nothing was recognised, so the
+          // capsule must go back to listening instead of staying on "Verstehe …".
+          log('nothing recognised in that utterance')
+          broadcast({ type: 'open', state: asrStreaming ? 'listening' : 'arming',
+                      transcript: '' })
+        }
+      } else if (payload.type === 'error') {
+        failVoice(payload.message)
+        stopAsr()
+      } else if (payload.type === 'info') {
+        log(payload.message)
+        asrAvailable = true
+        asrReason = null
+      }
+    })
+    createInterface({ input: asrProcess.stderr }).on('line', (line) => {
+      if (line.trim()) log(`asr: ${line.trim()}`)
+    })
+    asrProcess.on('exit', (code) => {
+      asrProcess = null
+      asrStreaming = false
+      clearTimeout(asrSilenceTimer)
+      if (shuttingDown || asrStopping) return
+      if (code !== 0) log(`speech worker exited with ${code}`)
+      if (listening) {
+        log('restarting the recogniser')
+        setTimeout(() => { if (!shuttingDown && listening) startAsr() }, 1200)
+      }
+    })
+  }
+
+  function stopAsr() {
+    // A worker that is being torn down still emits "end" with whatever it heard;
+    // acting on that reopened the capsule right after the user switched it off.
+    asrStopping = true
+    asrStreaming = false
+    voiceConfidence = null
+    clearTimeout(asrSilenceTimer)
+    if (!asrProcess) return
+    try { asrProcess.kill('SIGTERM') } catch { /* already gone */ }
+    asrProcess = null
+  }
+
+  function startOverlay() {
+    if (!withOverlay || shuttingDown) return
+    if (!existsSync(OVERLAY)) { log(`overlay script missing: ${OVERLAY}`); return }
+    const args = [OVERLAY, '--socket', socketFile, '--hotkey', hotkey,
+      '--escape-double-ms', String(escapeDoubleMs)]
+    if (options.opaque) args.push('--opaque')
+    overlayProcess = spawn('python3', args, {
+      env: { ...process.env, DISPLAY: display },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    createInterface({ input: overlayProcess.stderr }).on('line', (line) => {
+      if (line.trim()) log(`overlay: ${line.trim()}`)
+    })
+    overlayProcess.on('exit', (code, signal) => {
+      overlayProcess = null
+      if (shuttingDown) return
+      if (overlayRestarts >= 5) { log('overlay keeps dying; giving up'); return }
+      overlayRestarts += 1
+      log(`overlay exited (${signal ?? code}); restarting in 900 ms`)
+      setTimeout(startOverlay, 900)
+    })
+    log(`overlay started (hotkey ${hotkey}, display ${display})`)
+  }
+
+  async function shutdown(reason) {
+    if (shuttingDown) return
+    shuttingDown = true
+    log(`shutting down (${reason})`)
+    stopAsr()
+    restorePlayback()
+    if (overlayProcess) {
+      try { overlayProcess.kill('SIGTERM') } catch { /* already gone */ }
+      overlayProcess = null
+    }
+    try { await ipc.close() } catch { /* already closed */ }
+    setTimeout(() => process.exit(0), 120)
+  }
+
+  // A stale socket must not block an upgrade; probe, then replace.
+  const probe = await ipcRequest(socketFile, { type: 'status' }, { timeout: 400 })
+  if (probe.ok !== false && probe.type === 'status' && !options.replace) {
+    process.stdout.write(`${JSON.stringify({ type: 'status', alreadyRunning: true, socket: socketFile })}\n`)
+    process.exit(0)
+  }
+  await ipc.listen()
+  startOverlay()
+  if (alwaysListen) {
+    setTimeout(() => {
+      if (shuttingDown) return
+      startAsr()
+      // "arming" until the worker really streams, see the ASR handler
+      broadcast({ type: 'open', state: asrStreaming ? 'listening' : 'arming',
+                  transcript: '' })
+    }, 900)
+  }
+  process.stdout.write(`${JSON.stringify({ type: 'ready', socket: socketFile, display, hotkey })}\n`)
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'))
+  process.on('SIGINT', () => shutdown('SIGINT'))
+  process.on('uncaughtException', (error) => {
+    log(`uncaught: ${error.stack ?? error.message}`)
+  })
+  return null
+}
+
+// --------------------------------------------------------------------------- //
+// send / status / stop / overlay / asr / doctor
+// --------------------------------------------------------------------------- //
+
+async function commandSend() {
+  const raw = options._.join(' ')
+  let message
+  if (options.run) message = { type: 'run', text: String(options.run) }
+  else if (raw) {
+    try { message = JSON.parse(raw) } catch { message = { type: raw } }
+  } else {
+    process.stderr.write('usage: nimbus send \'{"type":"run","text":"open files"}\'\n')
+    return 1
+  }
+  const timeout = Number(options.timeout ?? 30000)
+  const reply = await ipcRequest(socketFile, message, { timeout })
+  process.stdout.write(`${JSON.stringify(reply)}\n`)
+  if (reply.type === 'result') return exitCodeFor(reply.result)
+  return reply.ok === false ? 1 : 0
+}
+
+async function commandAsk() {
+  const text = options._.join(' ') || options.text
+  if (!text || text === true) {
+    process.stderr.write('usage: nimbus ask "öffne den Texteditor"\n')
+    return 1
+  }
+  const reply = await ipcRequest(socketFile, { type: 'interpret', text: String(text) },
+    { timeout: 45000, expect: ['plan-preview', 'error', 'ok'] })
+  process.stdout.write(`${JSON.stringify(reply, null, 2)}\n`)
+  return reply.type === 'plan-preview' ? 0 : 1
+}
+
+async function commandStatus() {
+  const reply = await ipcRequest(socketFile, { type: 'status' }, { timeout: 1200 })
+  process.stdout.write(`${JSON.stringify(reply, null, 2)}\n`)
+  return reply.ok === false ? 1 : 0
+}
+
+async function commandStop() {
+  const reply = await ipcRequest(socketFile, { type: 'cancel', reason: 'cli' }, { timeout: 1500 })
+  process.stdout.write(`${JSON.stringify(reply)}\n`)
+  return reply.ok === false ? 1 : 0
+}
+
+async function commandOverlay() {
+  const args = [OVERLAY, '--socket', socketFile]
+  if (options.demo) args.push('--demo', String(options.demo))
+  if (options.opaque) args.push('--opaque')
+  if (options['no-grab']) args.push('--no-grab')
+  const child = spawn('python3', args, { env: { ...process.env, DISPLAY: display }, stdio: 'inherit' })
+  return new Promise((resolvePromise) => {
+    child.on('exit', (code) => resolvePromise(code ?? 0))
+  })
+}
+
+async function commandAsr() {
+  const args = [ASR]
+  if (options.list) args.push('--list')
+  else if (options.file) args.push('--file', String(options.file), '--lang', String(options.language ?? 'de'))
+  else args.push('--stream', '--lang', String(options.language ?? 'de'))
+  const child = spawn(asrPython(), args, { env: { ...process.env, DISPLAY: display }, stdio: 'inherit' })
+  return new Promise((resolvePromise) => {
+    child.on('exit', (code) => resolvePromise(code ?? 0))
+  })
+}
+
+async function commandDoctor() {
+  const checks = []
+  const check = async (label, fn) => {
+    try {
+      const detail = await fn()
+      checks.push({ label, ok: true, detail })
+    } catch (error) {
+      checks.push({ label, ok: false, detail: error.message })
+    }
+  }
+  await check('display is X11', async () => {
+    const type = sessionType()
+    if (type !== 'x11') throw new Error(`session type is ${type}`)
+    return `${display} (${type})`
+  })
+  await check('xdotool', async () => {
+    const result = await import('../lib/driver.mjs').then((mod) => mod.run('sh', ['-lc', 'command -v xdotool']))
+    if (result.code !== 0) throw new Error('xdotool not on PATH')
+    return result.stdout.trim()
+  })
+  await check('python3 + GTK3', async () => {
+    const result = await import('../lib/driver.mjs').then((mod) => mod.run('python3', ['-c',
+      'import gi; gi.require_version("Gtk","3.0"); from gi.repository import Gtk; print("gtk", Gtk.get_major_version())']))
+    if (result.code !== 0) throw new Error(result.stderr.trim() || 'GTK3 bindings missing')
+    return result.stdout.trim()
+  })
+  await check('overlay script', async () => {
+    if (!existsSync(OVERLAY)) throw new Error(`${OVERLAY} missing`)
+    return OVERLAY
+  })
+  await check('speech models', async () => {
+    const result = await import('../lib/driver.mjs').then((mod) => mod.run('sh', ['-lc', `command -v ${asrPython()}`]))
+    if (result.code !== 0) throw new Error('no python for the speech worker')
+    const list = await import('../lib/driver.mjs').then((mod) =>
+      mod.run(asrPython(), [ASR, '--list'], { timeout: 15000 }))
+    const payload = JSON.parse(list.stdout.trim().split('\n').pop() || '{}')
+    const installed = Object.entries(payload.installed ?? {}).filter(([, ok]) => ok).map(([lang]) => lang)
+    if (!installed.length) throw new Error(`none installed under ${payload.root}; run scripts/setup-asr.sh`)
+    const whisper = payload.whisper ?? {}
+    return `installed: ${installed.join(', ')}`
+      + (whisper.available
+        ? ` · whisper ${whisper.model} (final transcript)`
+        : ' · whisper missing, using the vosk text')
+  })
+  await check('screenshots (vision)', async () => {
+    const result = await import('../lib/driver.mjs').then((mod) =>
+      mod.run('sh', ['-lc', 'command -v import']))
+    if (result.code !== 0) {
+      throw new Error('ImageMagick "import" missing; the planner works without pictures')
+    }
+    return result.stdout.trim()
+  })
+  await check('daemon', async () => {
+    const reply = await ipcRequest(socketFile, { type: 'status' }, { timeout: 700 })
+    if (reply.ok === false) throw new Error('not running (start it with: nimbus serve)')
+    return `running, overlay=${reply.overlay}`
+  })
+  const width = Math.max(...checks.map((entry) => entry.label.length))
+  for (const entry of checks) {
+    process.stdout.write(`${entry.ok ? 'ok  ' : 'FAIL'}  ${entry.label.padEnd(width)}  ${entry.detail}\n`)
+  }
+  return checks.some((entry) => !entry.ok) ? 1 : 0
+}
+
+// --------------------------------------------------------------------------- //
+// dispatch
+// --------------------------------------------------------------------------- //
+
+const handlers = {
+  run: commandRun,
+  serve: commandServe,
+  send: commandSend,
+  status: commandStatus,
+  ask: commandAsk,
+  stop: commandStop,
+  overlay: commandOverlay,
+  asr: commandAsr,
+  doctor: commandDoctor,
+  plan: async () => {
+    const { plan } = await import('../lib/engine.mjs')
+    process.stdout.write(`${JSON.stringify(plan(options._.join(' ')), null, 2)}\n`)
+    return 0
+  },
+  help: async () => {
+    process.stdout.write(`nimbus <command>
+
+  serve     engine + overlay daemon (this is what the plugin starts)
+  run       execute one instruction without a daemon
+  send      send one IPC message to a running daemon
+  status    report daemon state
+  stop      cancel the running instruction
+  overlay   run only the overlay (supports --demo listening|acting|say|cursor)
+  asr       transcribe a WAV (--file X) or list models (--list)
+  plan      show how an instruction is parsed
+  doctor    check prerequisites
+`)
+    return 0
+  },
+}
+
+const handler = handlers[command] ?? handlers.help
+handler().then((code) => {
+  if (typeof code === 'number' && command !== 'serve') process.exit(code)
+}).catch((error) => {
+  process.stderr.write(`nimbus ${command} failed: ${error.stack ?? error.message}\n`)
+  process.exit(1)
+})

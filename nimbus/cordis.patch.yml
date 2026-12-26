@@ -1,0 +1,19 @@
+- insert:
+    - id: nimbus
+      name: '@local/dsh-nimbus'
+      config:
+        hotkey: "Alt+Shift+space"
+        escapeDoubleMs: 700
+        cursorSpeed: 1.0
+        language: "de"
+        browserCommand: ""
+        showSteps: true
+        dim: false
+        overlayAutoStart: true
+        alwaysListen: false
+        planner: llm
+        plannerProvider: ""
+        plannerModel: ""
+        plannerEffort: ""
+        vision: true
+        visionWidth: 1600

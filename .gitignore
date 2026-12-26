@@ -1,0 +1,13 @@
+# test artefacts and local machines
+test/results/
+test/out/
+test/venv/
+test/models/
+test/editor-buffer.txt
+reference/
+
+# python / node leftovers
+__pycache__/
+*.pyc
+node_modules/
+.venv/

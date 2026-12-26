@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Nimbus",
+    "description": "Drives the Linux/X11 desktop from a typed or spoken instruction and shows every step in an overlay above all windows; start with Super+Shift+space, stop with Escape twice.",
+    "detail": "docs/DETAIL.md"
+  }
+}
