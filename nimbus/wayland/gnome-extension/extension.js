@@ -347,117 +347,64 @@ export default class NimbusHelperExtension extends Extension {
     }
 
     async _screenshotBase64() {
-        const file = await this._captureFile(this._monitorRect());
-        if (!file) {
-            console.error('[nimbus-helper] no screenshot API available, returning empty string');
+        const bytes = await this._captureBytes(this._monitorRect());
+        if (!bytes) {
+            console.error('[nimbus-helper] screenshot failed, returning empty string');
             return '';
         }
-        const [ok, bytes] = file.load_contents(null);
-        if (!ok || !bytes)
-            return '';
         return GLib.base64_encode(bytes);
     }
 
-    /* Shell.Screenshot changed between GNOME versions: some releases expose
-     * static helpers on the class, others an instance with a
-     * "screenshot-taken" signal. Try both shapes, never throw, resolve null
-     * after a short timeout. */
-    _captureFile(rect) {
+    /* GNOME 46 takes the destination stream and a callback:
+     * screenshot_area(x, y, width, height, stream, callback) followed by
+     * screenshot_area_finish(result). Older versions exposed a promise or a
+     * "screenshot-taken" signal, so the shape is probed instead of assumed. */
+    _captureBytes(rect) {
         return new Promise(resolve => {
             let settled = false;
-            let timerId = 0;
-            const finish = file => {
+            const done = value => {
                 if (settled)
                     return;
                 settled = true;
-                if (timerId) {
-                    GLib.source_remove(timerId);
-                    timerId = 0;
-                }
-                resolve(file ?? null);
+                resolve(value ?? null);
             };
-            timerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, SCREENSHOT_TIMEOUT_MS, () => {
-                timerId = 0;
-                finish(null);
+            if (typeof Shell.Screenshot !== 'function') {
+                done(null);
+                return;
+            }
+            let shot;
+            try {
+                shot = new Shell.Screenshot();
+            } catch (e) {
+                console.error(`[nimbus-helper] Shell.Screenshot() failed: ${e}`);
+                done(null);
+                return;
+            }
+            if (typeof shot.screenshot_area !== 'function') {
+                console.error('[nimbus-helper] Shell.Screenshot has no screenshot_area');
+                done(null);
+                return;
+            }
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, SCREENSHOT_TIMEOUT_MS, () => {
+                done(null);
                 return GLib.SOURCE_REMOVE;
             });
-
-            for (const shoot of [() => this._shootStatic(rect, finish),
-                                 () => this._shootInstance(rect, finish)]) {
-                try {
-                    if (shoot())
-                        return;
-                } catch (e) {
-                    console.error(`[nimbus-helper] screenshot variant failed: ${e}`);
-                }
-            }
-            finish(null);
-        });
-    }
-
-    _shootStatic(rect, finish) {
-        const api = Shell.Screenshot;
-        if (!api)
-            return false;
-        if (typeof api.screenshot_area === 'function') {
-            this._consume(api.screenshot_area(rect.x, rect.y, rect.width, rect.height), finish);
-            return true;
-        }
-        if (typeof api.screenshot_stage_to_content === 'function') {
-            this._consume(api.screenshot_stage_to_content(), finish);
-            return true;
-        }
-        return false;
-    }
-
-    _shootInstance(rect, finish) {
-        if (typeof Shell.Screenshot !== 'function')
-            return false;
-        const shot = new Shell.Screenshot();
-        let hooked = false;
-        if (typeof shot.connect === 'function') {
+            const stream = Gio.MemoryOutputStream.new_resizable();
             try {
-                shot.connect('screenshot-taken', (_obj, file) => finish(this._asFile(file)));
-                hooked = true;
+                shot.screenshot_area(rect.x, rect.y, rect.width, rect.height, stream,
+                    (source, result) => {
+                        try {
+                            source.screenshot_area_finish(result);
+                            done(stream.steal_as_bytes().toArray());
+                        } catch (e) {
+                            console.error(`[nimbus-helper] screenshot_area failed: ${e}`);
+                            done(null);
+                        }
+                    });
             } catch (e) {
-                console.error(`[nimbus-helper] screenshot-taken hook failed: ${e}`);
+                console.error(`[nimbus-helper] screenshot_area call failed: ${e}`);
+                done(null);
             }
-        }
-        if (typeof shot.screenshot_area === 'function') {
-            this._consume(shot.screenshot_area(rect.x, rect.y, rect.width, rect.height), finish);
-            return true;
-        }
-        if (typeof shot.screenshot_stage_to_content === 'function') {
-            this._consume(shot.screenshot_stage_to_content(), finish);
-            return true;
-        }
-        // A "screenshot-taken" signal alone cannot trigger a capture.
-        console.error(`[nimbus-helper] Shell.Screenshot instance has no capture method (hooked=${hooked})`);
-        return false;
-    }
-
-    // Accepts Gio.File, Promise<...>, [success, Gio.File] or a GLib-like tuple.
-    _consume(result, finish) {
-        if (!result)
-            return; // signal-based variant reports through "screenshot-taken"
-        if (typeof result.then === 'function') {
-            result.then(value => finish(this._asFile(value)))
-                .catch(e => {
-                    console.error(`[nimbus-helper] screenshot promise failed: ${e}`);
-                    finish(null);
-                });
-            return;
-        }
-        finish(this._asFile(result));
-    }
-
-    _asFile(value) {
-        if (!value)
-            return null;
-        if (typeof value.load_contents === 'function' || typeof value.get_path === 'function')
-            return value;
-        if (typeof value.length === 'number' && value.length >= 2)
-            return this._asFile(value[1]);
-        return null;
+        });
     }
 }
