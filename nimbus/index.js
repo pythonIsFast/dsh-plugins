@@ -43,6 +43,9 @@ function resolveConfig(config = {}) {
     plannerProvider: config.plannerProvider ?? '',
     plannerModel: config.plannerModel ?? '',
     plannerEffort: config.plannerEffort ?? '',
+    // Whisper size for the final transcript: "small" (default, accurate) or
+    // "base" (about twice as fast, noticeably weaker on German).
+    whisperModel: config.whisperModel ?? '',
     // Vision: the planner gets a screenshot of the whole screen. On by default
     // because that is what makes "click the best offer" possible at all; the
     // picture goes to the model provider, so it can be switched off.
@@ -139,6 +142,7 @@ export function apply(ctx, config = {}) {
       '--planner', String(options.planner),
       '--vision', String(options.vision),
       '--vision-width', String(options.visionWidth),
+      ...(options.whisperModel ? ['--whisper-model', String(options.whisperModel)] : []),
       ...(caps.inputBackend ? ['--input-backend', caps.inputBackend] : []),
       ...(options.browserCommand ? ['--browser-command', options.browserCommand] : []),
     ], {

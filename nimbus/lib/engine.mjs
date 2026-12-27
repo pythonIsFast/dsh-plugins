@@ -332,8 +332,20 @@ export function createEngine(options = {}) {
     let entry = null
     let before = null
     let existing = null
+    let browserArgv = null
     steps.push(await step('resolve', `Find ${intent.app}`, async () => {
-      entry = resolveApp(intent.app)
+      // "Öffne den Browser" means the browser the user actually configured. Name
+      // scoring cannot answer that: it happily lands on a lockdown browser or on
+      // one of Edge's per-app windows.
+      const askedForBrowser = /^(?:der\s+|den\s+|die\s+|einen\s+)?(browser|brauser|internet|web-?browser)$/i
+        .test(String(intent.app).trim())
+      if (askedForBrowser) {
+        const chosen = await defaultBrowser()
+        browserArgv = chosen.argv
+        entry = { id: chosen.id, name: chosen.name, exec: chosen.argv.join(' ') }
+      } else {
+        entry = resolveApp(intent.app)
+      }
       if (!entry) throw new Error(`no application named "${intent.app}"`)
       existing = await focusFirst(classHints(intent.app, entry))
       return existing ? `${entry.name} (already open)` : entry.name
@@ -344,6 +356,7 @@ export function createEngine(options = {}) {
     if (cancelled) throw new CancelledError()
     steps.push(await step('launch', `Start ${entry.name}`, async () => {
       before = await allWindows()
+      if (browserArgv) return launchArgv(browserArgv).command
       const launched = launchEntry(entry)
       return launched.command
     }))

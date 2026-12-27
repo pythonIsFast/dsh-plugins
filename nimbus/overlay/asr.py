@@ -588,6 +588,11 @@ def whisper_model():
         if _WHISPER is not None or _WHISPER_TRIED:
             return _WHISPER
         _WHISPER_TRIED = True
+        # "off" keeps the fast vosk text: on a slow CPU whisper costs a second or
+        # more per sentence, and some people prefer the instant answer.
+        if WHISPER_MODEL.strip().lower() in ("off", "none", "false"):
+            emit({"type": "info", "message": "whisper disabled; using the vosk text"})
+            return None
         try:
             from faster_whisper import WhisperModel  # noqa: PLC0415 - optional dependency
         except Exception as exc:  # noqa: BLE001 - any import problem means "not installed"

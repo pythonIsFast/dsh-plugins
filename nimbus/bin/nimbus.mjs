@@ -691,8 +691,12 @@ async function commandServe() {
                       ttlMs: 5000 })
     }, 10000)
     const python = asrPython()
+    // The whisper size decides the latency of every sentence: "small" is more
+    // accurate, "base" roughly twice as fast on a slow CPU.
+    const asrEnv = { ...process.env, DISPLAY: display }
+    if (options['whisper-model']) asrEnv.NIMBUS_WHISPER_MODEL = String(options['whisper-model'])
     asrProcess = spawn(python, [ASR, '--stream', '--continuous', '--lang', language], {
-      env: { ...process.env, DISPLAY: display },
+      env: asrEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     asrStopping = false

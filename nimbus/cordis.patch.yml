@@ -17,3 +17,4 @@
         plannerEffort: ""
         vision: true
         visionWidth: 1600
+        whisperModel: ""   # "small" (default) or "base" for roughly half the latency

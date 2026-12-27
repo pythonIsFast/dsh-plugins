@@ -534,12 +534,28 @@ export function resolveApp(query, options = {}) {
   const alias = ALIASES[query.toLowerCase().trim()]
   if (alias) {
     for (const wanted of alias) {
-      const hit = entries.find((entry) => entry.id === wanted || entry.id.toLowerCase() === wanted.toLowerCase())
+      // Desktop ids carry suffixes: Edge ships as
+      // "com.microsoft.Edge.flextop.msedge-…-Default", so the bare alias has to
+      // match as a prefix too - otherwise "browser" misses every installed
+      // browser and scoring picks the first entry with "browser" in its name.
+      const wantedId = wanted.toLowerCase()
+      const hit = entries.find((entry) => {
+        const id = entry.id.toLowerCase()
+        return id === wantedId || id.startsWith(`${wantedId}.`)
+          || id.startsWith(`${wantedId}-`)
+      })
       if (hit) return { ...hit, matchedBy: 'alias' }
     }
   }
   const ranked = entries
-    .filter((entry) => options.includeHidden || !entry.noDisplay || scoreEntry(entry, query) >= 80)
+    .filter((entry) => {
+      // "Safe Exam Browser" is a lockdown browser; a spoken "open the browser"
+      // must never start it, so it only answers to its own name.
+      if (/safe\s*-?\s*exam|^seb$|\bseb\b/i.test(entry.name)
+          && !/safe\s*-?\s*exam|\bseb\b/i.test(query))
+        return false
+      return options.includeHidden || !entry.noDisplay || scoreEntry(entry, query) >= 80
+    })
     .map((entry) => ({ entry, score: scoreEntry(entry, query) }))
     .filter((candidate) => candidate.score > 0)
     .sort((a, b) => b.score - a.score || a.entry.name.length - b.entry.name.length)
