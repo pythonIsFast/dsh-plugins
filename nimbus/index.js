@@ -22,7 +22,8 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { createIpcClient, ipcRequest } from './lib/ipc.mjs'
-import { SYSTEM_PROMPT, parsePlan, withConfidence, withContext, withVision } from './lib/planner.mjs'
+import { SYSTEM_PROMPT, VERIFY_PROMPT, parsePlan, parseVerdict, withConfidence, withContext,
+  withVision } from './lib/planner.mjs'
 import { runtimeDir, sessionType, socketPath } from './lib/driver.mjs'
 
 const ROOT = dirname(fileURLToPath(import.meta.url))
@@ -221,7 +222,7 @@ export function apply(ctx, config = {}) {
 
   /** Ask the configured model to turn one sentence into a JSON plan. */
   async function askModel(text, confidence = null, engine = null, context = null,
-                          image = null, screen = null) {
+                          image = null, screen = null, mode = 'plan') {
     if (!llm) return null
     const selection = defaultModel?.currentSelection?.() ?? {}
     log(`planner selection: ${JSON.stringify(selection)}`)
@@ -238,19 +239,23 @@ export function apply(ctx, config = {}) {
       effort = options.plannerEffort || (supported.includes('low') ? 'low' : undefined)
     } catch { /* model metadata optional */ }
     const picture = await imageBlock(image)
+    const verifying = mode === 'verify'
+    const system = verifying ? VERIFY_PROMPT : SYSTEM_PROMPT
+    const prompt = verifying
+      ? `Ziel: ${text}\nBisher ausgeführt: ${context || 'nichts'}`
+        + (picture ? '\nEin Screenshot des aktuellen Bildschirms liegt bei.' : '')
+      : withVision(withContext(withConfidence(text, confidence, engine), context),
+                   picture ? image : null, screen)
     let output = ''
     const stream = llm.stream({
       provider,
       model,
       ...(effort ? { reasoningEffort: effort } : {}),
-      system: SYSTEM_PROMPT,
+      system,
       messages: [{ role: 'user',
-                   content: [{ type: 'text',
-                               text: withVision(withContext(
-                                 withConfidence(text, confidence, engine), context),
-                                 picture ? image : null, screen) },
+                   content: [{ type: 'text', text: prompt },
                              ...(picture ? [picture] : [])] }],
-      maxTokens: 600,
+      maxTokens: verifying ? 400 : 600,
       temperature: 0,
     })
     const started = Date.now()
@@ -259,7 +264,7 @@ export function apply(ctx, config = {}) {
     }
     log(`model ${provider}/${model} answered in ${Date.now() - started} ms (${output.length} chars)`)
     if (!output.trim()) log('model returned no text')
-    return parsePlan(output)
+    return verifying ? parseVerdict(output) : parsePlan(output)
   }
 
   if (llm && options.planner === 'llm') {
@@ -279,7 +284,8 @@ export function apply(ctx, config = {}) {
           (message.image ? ` + ${message.image.width}x${message.image.height} screenshot` : ''))
         askModel(String(message.text ?? ''), message.confidence ?? null,
                  message.engine ?? null, message.context ?? null,
-                 message.image ?? null, message.screen ?? null)
+                 message.image ?? null, message.screen ?? null,
+                 message.mode === 'verify' ? 'verify' : 'plan')
           .then((plan) => plannerClient?.send({ type: 'plan', id: message.id, plan }))
           .catch((error) => {
             log(`planner failed: ${error?.message ?? error}`)

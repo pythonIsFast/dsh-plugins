@@ -172,3 +172,33 @@ export function parsePlan(text) {
   if (steps.length === 0 && !say) return null
   return { say, steps }
 }
+
+export const VERIFY_PROMPT = `Du bist die Kontrollschicht von "Nimbus", einem Agenten, der einen Linux-Desktop bedient.
+Du bekommst das Ziel des Nutzers, die bereits ausgeführten Schritte und einen Screenshot des
+aktuellen Bildschirms. Entscheide, ob das Ziel erreicht ist - und wenn nicht, was jetzt zu tun ist.
+
+Antworte AUSSCHLIESSLICH mit JSON, ohne Erklärung, ohne Code-Fences:
+{"done":true,"say":"<kurz, was du siehst>"}
+{"done":false,"say":"<kurz, was fehlt>","steps":[ ... ]}
+
+Regeln:
+- done=true nur, wenn der Screenshot das Ziel erkennbar zeigt (Fenster offen, Text im Feld,
+  Seite geladen, Treffer sichtbar). Ein leerer Bildschirm, ein Dialog oder eine Fehlermeldung
+  ist NICHT erledigt.
+- Höchstens 3 Korrekturschritte, nur aus den Aktionen open_app, type_text, web_search,
+  fill_form, click, key, scroll, wait.
+- Koordinaten für "click" beziehen sich auf das Bild, nicht auf den Text.
+- Ist das Ziel nachweislich erreicht oder nicht erreichbar, antworte ohne "steps".
+- Erfinde keinen Erfolg und keine Schritte, die das Ziel verändern statt herbeizuführen.`
+
+/** Validate one verification answer: {done, say, steps} or null. */
+export function parseVerdict(text) {
+  const raw = typeof text === 'string' ? extractJson(text) : text
+  if (!raw || typeof raw !== 'object') return null
+  const plan = parsePlan({ ...raw, say: typeof raw.say === 'string' ? raw.say : undefined })
+  const done = raw.done === true || raw.ok === true || raw.complete === true
+  const say = plan?.say ?? ''
+  const steps = plan?.steps ?? []
+  if (!done && !steps.length && !say) return null
+  return { done, say, steps }
+}

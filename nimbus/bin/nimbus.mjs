@@ -496,7 +496,8 @@ async function commandServe() {
    * acting on a wrong sentence.
    */
   function askPlanner(text, { timeoutMs = 20000, confidence = null, asrEngine = null,
-                              context = null, image = null, screen = null } = {}) {
+                              context = null, image = null, screen = null,
+                              mode = null } = {}) {
     // Two plugin instances can be connected at once (one per open DSH session),
     // and a reloaded plugin reconnects last, so the newest live peer is asked
     // first and the next one only when it stays silent. Without this a stale
@@ -511,6 +512,7 @@ async function commandServe() {
       ...(confidence === null ? {} : { confidence }),
       ...(asrEngine === null ? {} : { engine: asrEngine }),
       ...(context === null ? {} : { context }),
+      ...(mode === null ? {} : { mode }),
       ...(image === null ? {} : {
         image: { data: image.data.toString('base64'), mediaType: image.mediaType,
                  width: image.width, height: image.height },
@@ -611,6 +613,7 @@ async function commandServe() {
         result.plannedCount = plan.steps?.length ?? 0
         result.confidence = confidence
         if (plan.say) broadcast({ type: 'say', text: plan.say, ttlMs: 6000 })
+        result = await correctResult(instruction, result, geometry)
       } else {
         if (plannerMode === 'llm') log('falling back to the local pattern planner')
         result = await engine.execute(instruction)
@@ -640,6 +643,53 @@ async function commandServe() {
     if (queue.length && !result.cancelled) {
       const next = queue.shift()
       setTimeout(() => runInstruction(next.text, next.source), 30)
+    }
+    return result
+  }
+
+  /**
+   * Look at the result and correct it.
+   *
+   * Every step of a plan is executed blind. The reference agent - and this one,
+   * once the shell helper answers - closes that gap by looking at the screen
+   * afterwards: a screenshot goes back to the model with the goal and what was
+   * already done, and a "not reached" verdict may add up to a few fix-up steps.
+   * Two rounds are the cap; a third rarely helps and keeps the capsule busy.
+   */
+  async function correctResult(instruction, result, screen) {
+    if (!visionEnabled || plannerMode !== 'llm') return result
+    for (let round = 1; round <= 2; round += 1) {
+      if (result.cancelled) break
+      let shot = null
+      try {
+        shot = await captureScreen({ display, path: join(runtimeDir(), 'vision-check.jpg'),
+                                     maxWidth: visionMaxWidth })
+      } catch (error) {
+        log(`verify: screenshot failed (${error?.message ?? error})`)
+      }
+      if (!shot) break
+      const executed = (result.steps ?? []).map((step) => step.label).filter(Boolean)
+        .slice(-6).join('; ')
+      const verdict = await askPlanner(instruction, { mode: 'verify', context: executed,
+        image: shot, screen, timeoutMs: 25000 })
+      if (!verdict) break
+      if (verdict.done) {
+        log(`verify: goal reached (round ${round})`)
+        break
+      }
+      if (!verdict.steps?.length) {
+        log(`verify: not reached, no fix-up suggested (${verdict.say ?? ''})`)
+        break
+      }
+      log(`verify: correcting with ${verdict.steps.length} step(s)`)
+      broadcast({ type: 'state', state: 'acting', transcript: instruction,
+                  detail: 'Korrigiere …', ttlMs: 6000 })
+      const plan = scaleClickPlan(verdict, shot, screen ?? await engine.geometry())
+      const fixed = await engine.executePlan(plan)
+      result.steps = [...(result.steps ?? []), ...(fixed.steps ?? [])]
+      result.totalMs = (result.totalMs ?? 0) + (fixed.totalMs ?? 0)
+      result.corrections = round
+      if (!fixed.ok) break
     }
     return result
   }
