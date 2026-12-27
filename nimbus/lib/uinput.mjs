@@ -15,7 +15,7 @@
  */
 
 import { spawn } from 'node:child_process'
-import { accessSync, constants, existsSync } from 'node:fs'
+import { accessSync, constants, existsSync, readFileSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
 
 /** Every backend name this module understands, in preference order per session. */
@@ -129,9 +129,9 @@ function wheelSteps(amount) {
 // --------------------------------------------------------------------------- //
 
 /**
- * Modifiers and keys Nimbus actually reaches for, mapped to Linux keycodes
- * (`/usr/include/linux/input-event-codes.h`). ydotool accepts no key names, so
- * anything outside this table is refused with the missing name in the message.
+ * Modifiers and keys Nimbus reaches for, mapped to Linux keycodes
+ * (`/usr/include/linux/input-event-codes.h`). Only ydotool 1.x speaks these;
+ * 0.1.x wants key names, see YDOTOOL_NAMES.
  */
 const YDOTOOL_KEYCODES = {
   ctrl: 29, control: 29, alt: 56, shift: 42, super: 125, meta: 125, win: 125,
@@ -174,15 +174,109 @@ function ydotoolKeyArgs(combination) {
 /** ydotool button codes: 0xC0 left, 0xC1 middle, 0xC2 right, 0xC4/0xC5 wheel. */
 const YDOTOOL_BUTTONS = { 1: '0xC0', 2: '0xC1', 3: '0xC2' }
 
+/**
+ * The same keys as names, which ydotool 0.1.x expects: `key ctrl+a` instead of
+ * `key 29:1 30:1 30:0 29:0`. Uppercase letters and digits pass through.
+ */
+const YDOTOOL_NAMES = {
+  ctrl: 'ctrl', control: 'ctrl', alt: 'alt', shift: 'shift',
+  super: 'super', meta: 'super', win: 'super',
+  return: 'enter', enter: 'enter', escape: 'esc', esc: 'esc', tab: 'tab',
+  backspace: 'backspace', delete: 'delete', space: 'space',
+  up: 'up', down: 'down', left: 'left', right: 'right',
+  home: 'home', end: 'end', pageup: 'pageup', pagedown: 'pagedown',
+  xf86audiolowervolume: 'volumedown', xf86audioraisevolume: 'volumeup',
+  xf86audiomute: 'mute',
+}
+
+/** One `key` argument for ydotool 0.1.x, e.g. "ctrl+shift+t". */
+function ydotoolSequence(combination) {
+  const parts = String(combination).split('+').map((part) => part.trim()).filter(Boolean)
+  if (!parts.length) return { error: 'ydotool: empty key combination' }
+  const names = []
+  for (const part of parts) {
+    const key = part.toLowerCase()
+    if (YDOTOOL_NAMES[key]) {
+      names.push(YDOTOOL_NAMES[key])
+    } else if (/^f\d{1,2}$/.test(key) || /^[a-z0-9]$/.test(key)) {
+      names.push(key)
+    } else {
+      return { error: `ydotool: no key mapped for "${part}"` }
+    }
+  }
+  return { sequence: names.join('+') }
+}
+
+/**
+ * Which ydotool generation is installed. 0.1.x presses key *names* and takes
+ * buttons 1/2/3; 1.x presses `keycode:state` pairs and 0xC0 button codes. The
+ * two are not compatible, so every call has to know which one it talks to.
+ */
+let ydotoolFlavorPromise = null
+function ydotoolFlavor() {
+  if (!ydotoolFlavorPromise) {
+    // Probing with a real call is not an option: both generations open
+    // /dev/uinput before they parse their arguments, and `--help` is unknown to
+    // 0.1.x. The bundled help text inside the binary is unambiguous instead.
+    ydotoolFlavorPromise = Promise.resolve().then(() => {
+      const binary = executableOnPath('ydotool')
+      if (!binary) return 'modern'
+      try {
+        const text = readFileSync(binary).toString('latin1')
+        if (text.includes('<key sequence>')) return 'legacy'
+        return 'modern'
+      } catch {
+        return 'modern'
+      }
+    })
+  }
+  return ydotoolFlavorPromise
+}
+
+/**
+ * Type text through the clipboard.
+ *
+ * ydotool 0.1.x types US keycodes only: umlauts, "ß" and most punctuation come
+ * out as the wrong characters. Putting the text on the Wayland clipboard and
+ * pressing ctrl+v is exact, layout independent and fast; the previous clipboard
+ * content is restored afterwards.
+ */
+async function typeViaClipboard(text) {
+  if (!executableOnPath('wl-copy')) return null
+  const previous = await execTool('wl-paste', ['--no-newline'], { timeout: 1500 })
+  const copied = await execTool('wl-copy', [], { input: String(text), timeout: 4000 })
+  if (copied.code !== 0) return null
+  return {
+    restore: async () => {
+      if (previous.code !== 0 || !previous.stdout) return
+      await execTool('wl-copy', [], { input: previous.stdout, timeout: 3000 })
+    },
+  }
+}
+
 /** Type one line of text through ydotool's stdin, which avoids quoting problems. */
 async function ydotoolTypeLine(line) {
   const result = await execTool('ydotool', ['type', '--file', '-'], { input: line })
   return result.code === 0 ? null : (result.stderr.trim() || 'ydotool type failed')
 }
 
+/** Type one line with ydotool 0.1.x, which has no stdin mode (`--file -`). */
+async function legacyTypeLine(line) {
+  const result = await execTool('ydotool', ['type', '--key-delay', '6', line])
+  return result.code === 0 ? null : (result.stderr.trim() || 'ydotool type failed')
+}
+
 /** ydotool backend: one short-lived client process per action. */
 function ydotoolInput() {
+  /** Press Return: a chord with no modifier, syntax depending on the generation. */
   async function returnPress() {
+    const flavor = await ydotoolFlavor()
+    if (flavor === 'legacy') {
+      const { sequence, error } = ydotoolSequence('Return')
+      if (error) return error
+      const result = await execTool('ydotool', ['key', '--key-delay', '6', sequence])
+      return result.code === 0 ? null : (result.stderr.trim() || 'ydotool key failed')
+    }
     const { args, error } = ydotoolKeyArgs('Return')
     if (error) return error
     const result = await execTool('ydotool', args)
@@ -193,18 +287,39 @@ function ydotoolInput() {
     name: 'ydotool',
 
     async typeText(text, { submit = false } = {}) {
-      const lines = String(text).split('\n')
+      const content = String(text)
       let typed = 0
-      for (const [index, line] of lines.entries()) {
-        if (line.length) {
-          const failure = await ydotoolTypeLine(line)
-          if (failure) return { ok: false, detail: failure }
-          typed += line.length
+      // The clipboard path is exact for umlauts and punctuation on both
+      // generations, so it is tried first.
+      const clipboard = await typeViaClipboard(content)
+      if (clipboard) {
+        try {
+          const { sequence } = ydotoolSequence('ctrl+v')
+          const flavor = await ydotoolFlavor()
+          const args = flavor === 'legacy'
+            ? ['key', '--key-delay', '6', sequence]
+            : ydotoolKeyArgs('ctrl+v').args
+          const pasted = await execTool('ydotool', args)
+          if (pasted.code !== 0) return verdict(pasted, 'ydotool ctrl+v')
+          typed = content.length
+        } finally {
+          await clipboard.restore()
         }
-        // A newline in the text is a Return press in the target window.
-        if (index < lines.length - 1) {
-          const failure = await returnPress()
-          if (failure) return { ok: false, detail: failure }
+      } else {
+        const flavor = await ydotoolFlavor()
+        const lines = content.split('\n')
+        for (const [index, line] of lines.entries()) {
+          if (line.length) {
+            const failure = flavor === 'legacy'
+              ? await legacyTypeLine(line)
+              : await ydotoolTypeLine(line)
+            if (failure) return { ok: false, detail: failure }
+            typed += line.length
+          }
+          if (index < lines.length - 1) {
+            const failure = await returnPress()
+            if (failure) return { ok: false, detail: failure }
+          }
         }
       }
       if (submit) {
@@ -215,8 +330,17 @@ function ydotoolInput() {
     },
 
     async pressKey(combination, { repeat = 1 } = {}) {
-      const { args, error } = ydotoolKeyArgs(combination)
-      if (error) return { ok: false, detail: error }
+      const flavor = await ydotoolFlavor()
+      let args
+      if (flavor === 'legacy') {
+        const { sequence, error } = ydotoolSequence(combination)
+        if (error) return { ok: false, detail: error }
+        args = ['key', '--key-delay', '6', sequence]
+      } else {
+        const built = ydotoolKeyArgs(combination)
+        if (built.error) return { ok: false, detail: built.error }
+        args = built.args
+      }
       for (let i = 0; i < Math.max(1, repeat); i += 1) {
         const result = await execTool('ydotool', args)
         if (result.code !== 0) return verdict(result, `ydotool key ${combination}`)
@@ -225,37 +349,45 @@ function ydotoolInput() {
     },
 
     async click(x, y, { button = 1 } = {}) {
-      const code = YDOTOOL_BUTTONS[button]
-      if (!code) return { ok: false, detail: `ydotool: unsupported mouse button ${button}` }
-      const moved = await execTool('ydotool',
-        ['mousemove', '--absolute', String(Math.round(x)), String(Math.round(y))])
+      const flavor = await ydotoolFlavor()
+      // 0.1.x takes absolute coordinates without a flag; 1.x needs --absolute.
+      const moveArgs = flavor === 'legacy'
+        ? ['mousemove', String(Math.round(x)), String(Math.round(y))]
+        : ['mousemove', '--absolute', String(Math.round(x)), String(Math.round(y))]
+      const moved = await execTool('ydotool', moveArgs)
       if (moved.code !== 0) return verdict(moved, 'ydotool mousemove')
+      let code
+      if (flavor === 'legacy') {
+        // 1 left, 2 right, 3 middle.
+        code = button === 2 ? '3' : button === 3 ? '2' : '1'
+      } else {
+        code = YDOTOOL_BUTTONS[button]
+      }
+      if (!code) return { ok: false, detail: `ydotool: unsupported mouse button ${button}` }
       const clicked = await execTool('ydotool', ['click', code])
       return verdict(clicked, `click ${button} at ${Math.round(x)},${Math.round(y)} via ydotool`)
     },
 
     async scroll(amount) {
-      const code = Number(amount) >= 0 ? '0xC4' : '0xC5'
-      const result = await execTool('ydotool', ['click', '--repeat', String(wheelSteps(amount)), code])
+      const flavor = await ydotoolFlavor()
+      const steps = wheelSteps(amount)
+      const up = Number(amount) >= 0
+      if (flavor === 'legacy') {
+        // Wheel is buttons 4 (up) and 5 (down); 0.1.x has no --repeat.
+        for (let i = 0; i < steps; i += 1) {
+          const result = await execTool('ydotool', ['click', up ? '4' : '5'])
+          if (result.code !== 0) return verdict(result, 'ydotool wheel')
+        }
+        return { ok: true, detail: `scroll ${steps} via ydotool` }
+      }
+      const code = up ? '0xC4' : '0xC5'
+      const result = await execTool('ydotool', ['click', '--repeat', String(steps), code])
       return verdict(result, `scroll ${Math.round(Number(amount) || 0)} via ydotool`)
     },
   }
 }
 
-// --------------------------------------------------------------------------- //
-// dotool: a command stream on stdin, with human key names
-// --------------------------------------------------------------------------- //
 
-/** dotool button names; the tool has no numeric buttons. */
-const DOTOOL_BUTTONS = { 1: 'left', 2: 'middle', 3: 'right' }
-
-/** Feed one command script to dotool and report its verdict. */
-async function dotoolRun(lines, detail) {
-  const result = await execTool('dotool', [], { input: `${lines.join('\n')}\n`, timeout: 12000 })
-  return verdict(result, detail)
-}
-
-/** dotool backend: one process per action, commands separated by newlines. */
 function dotoolInput() {
   return {
     name: 'dotool',
