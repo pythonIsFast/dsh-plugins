@@ -113,11 +113,17 @@ export function apply(ctx, config = {}) {
     // daemon log and the status output stay honest instead of naming a backend.
     if (inputBackend === 'none') inputBackend = null
     if (!inputBackend && session === 'x11') inputBackend = 'xdotool'
+    // Windows and screenshots are not an X11 privilege any more: the GNOME
+    // helper answers them on Wayland. Probing it here keeps the reported
+    // capabilities honest instead of repeating the session type.
+    const wayland = await import('./lib/wayland.mjs').catch(() => null)
+    const helper = wayland ? await wayland.helperAvailable().catch(() => false) : false
+    const windowControl = session === 'x11' || helper
     return {
       sessionType: session,
       inputBackend,
-      windows: session === 'x11',
-      screenshots: session === 'x11',
+      windows: windowControl,
+      screenshots: windowControl,
     }
   }
 
