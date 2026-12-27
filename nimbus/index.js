@@ -264,7 +264,12 @@ export function apply(ctx, config = {}) {
     }
     log(`model ${provider}/${model} answered in ${Date.now() - started} ms (${output.length} chars)`)
     if (!output.trim()) log('model returned no text')
-    return verifying ? parseVerdict(output) : parsePlan(output)
+    const parsed = verifying ? parseVerdict(output) : parsePlan(output)
+    // A silent "null" makes the daemon fall back to the local patterns without a
+    // trace; keep the rejected answer so the reason is visible in the log.
+    if (!parsed) log(`model answer rejected (${verifying ? 'verdict' : 'plan'}): `
+      + `${output.replace(/\s+/g, ' ').slice(0, 200)}`)
+    return parsed
   }
 
   if (llm && options.planner === 'llm') {

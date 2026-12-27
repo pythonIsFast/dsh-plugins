@@ -627,6 +627,11 @@ async function commandServe() {
         if (plannerMode === 'llm') log('falling back to the local pattern planner')
         result = await engine.execute(instruction)
         result.confidence = confidence
+        // The pattern planner can act too (open, type, search), so its result is
+        // verified by the same loop - otherwise only model plans were ever checked.
+        if ((result.steps ?? []).length) {
+          result = await correctResult(instruction, result, geometry)
+        }
       }
     } catch (error) {
       // A crash in one instruction used to leave `busy` true forever and the
