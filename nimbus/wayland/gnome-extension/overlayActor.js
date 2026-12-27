@@ -432,8 +432,10 @@ export default class NimbusOverlay {
             }
         });
 
-        container.add_child(cloud);
+        // Card first, cloud second: the cloud's lower lobes overlap the capsule
+        // row and must paint on top of it, as in the GTK overlay.
         container.add_child(card);
+        container.add_child(cloud);
 
         this._actor = container;
         this._cloudActor = cloud;
@@ -529,7 +531,8 @@ export default class NimbusOverlay {
             return;
 
         const {cloudDiameter, cloudSize} = this._geometry;
-        const pivotY = clamp(0.6 * cloudDiameter / Math.max(1, cloudSize), 0, 1);
+        // Grows out of the capsule row, which the cloud's lower part overlaps.
+        const pivotY = clamp(1 - 0.40 * this._geometry.metrics.h / Math.max(1, cloudSize), 0, 1);
 
         try {
             cloud.set_pivot_point(0.5, pivotY);
@@ -665,10 +668,19 @@ export default class NimbusOverlay {
         // surface keeps a margin around it.
         const margin = Math.round(metrics.h * 0.6);
 
+        // The cloud floats above the capsule and dips h * 0.40 into it; the
+        // capsule sits below by blob_d * 0.92. Same geometry as overlay.py
+        // (`chrome_top = m.top + blob_d * 0.92`, cloud at
+        // `chrome_top + h * 0.40 - cloudSize`).
+        const cloudY = margin;
+        const cardTop = Math.round(cloudY + cloudSize - metrics.h * 0.40);
+
         const actorWidth = Math.max(card.width + margin * 2, cloudSize);
-        const actorHeight = Math.round(margin + card.height + cloudDiameter * 1.3);
+        const actorHeight = Math.round(cardTop + card.height + margin);
         const actorX = Math.round(monitor.x + (monitor.width - actorWidth) / 2);
-        const actorY = Math.round(monitor.y + metrics.top - margin);
+        // Never let the cloud slide off the top of the screen.
+        const actorY = Math.round(Math.max(monitor.y + 2 - cloudY,
+            monitor.y + metrics.top + cloudDiameter * 0.92 - cardTop));
 
         this._geometry = {
             metrics,
@@ -687,14 +699,12 @@ export default class NimbusOverlay {
         this._actor.set_position(actorX, actorY);
         this._actor.set_size(actorWidth, actorHeight);
 
-        this._cardActor.set_position(Math.round((actorWidth - card.width) / 2) - margin, 0);
+        this._cardActor.set_position(Math.round((actorWidth - card.width) / 2) - margin,
+            cardTop - margin);
         this._cardActor.set_size(card.width + margin * 2, card.height + margin * 2);
 
-        // The cloud hangs below the card, overlapping its bottom edge so the
-        // lobes still touch the capsule row.
-        this._cloudActor.set_position(
-            Math.round((actorWidth - cloudSize) / 2),
-            Math.max(0, Math.round(card.height - cloudDiameter * 0.6)));
+        // The cloud floats above the capsule, its lower lobes touching the row.
+        this._cloudActor.set_position(Math.round((actorWidth - cloudSize) / 2), cloudY);
         this._cloudActor.set_size(cloudSize, cloudSize);
     }
 
