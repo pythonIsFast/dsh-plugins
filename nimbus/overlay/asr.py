@@ -219,6 +219,17 @@ def pick_source(preferred: str | None) -> str | None:
     sources = list_sources()
     inputs = [name for name in sources if ".monitor" not in name]
     if inputs:
+        # The first input is not necessarily the live one: a laptop lists its
+        # dead headphone-jack microphone before the built-in digital one.
+        # Honour the configured default source instead.
+        try:
+            default = subprocess.run(["pactl", "get-default-source"],
+                                     capture_output=True, text=True,
+                                     timeout=5).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            default = ""
+        if default and default in inputs:
+            return default
         return inputs[0]
     return None
 
