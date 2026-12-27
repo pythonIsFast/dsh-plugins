@@ -524,4 +524,8 @@ export function apply(ctx, config = {}) {
 }
 
 export const name = '@local/dsh-nimbus'
-export const inject = []
+// Hardware dependencies: apply() registers the tools and /nimbus at load time,
+// so it must run after these services exist. Without the declaration Cordis
+// applies the plugin in parallel and ctx.get() returns undefined on a cold
+// start - the tools and the command then silently never register.
+export const inject = ['tools', 'commands', 'llm']
