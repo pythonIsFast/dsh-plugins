@@ -289,6 +289,7 @@ function ydotoolInput() {
     async typeText(text, { submit = false } = {}) {
       const content = String(text)
       let typed = 0
+      let typedVia = 'keycodes'
       // The clipboard path is exact for umlauts and punctuation on both
       // generations, so it is tried first.
       const clipboard = await typeViaClipboard(content)
@@ -302,6 +303,11 @@ function ydotoolInput() {
           const pasted = await execTool('ydotool', args)
           if (pasted.code !== 0) return verdict(pasted, 'ydotool ctrl+v')
           typed = content.length
+          typedVia = 'clipboard'
+          // The target reads the selection asynchronously: restoring it in the
+          // same tick made the app paste the *previous* clipboard content (which
+          // is exactly how the mangled URL above ended up in a search field).
+          await new Promise((done) => setTimeout(done, 300))
         } finally {
           await clipboard.restore()
         }
@@ -326,7 +332,7 @@ function ydotoolInput() {
         const failure = await returnPress()
         if (failure) return { ok: false, detail: failure }
       }
-      return { ok: true, detail: `${typed} characters via ydotool`, characters: typed }
+      return { ok: true, detail: `${typed} characters via ydotool (${typedVia})`, characters: typed }
     },
 
     async pressKey(combination, { repeat = 1 } = {}) {
