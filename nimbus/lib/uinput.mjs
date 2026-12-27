@@ -105,6 +105,14 @@ function execTool(command, args, { input, timeout = 8000 } = {}) {
     child.stdout.on('data', (chunk) => { stdout += chunk })
     child.stderr.on('data', (chunk) => { stderr += chunk })
     child.on('error', (error) => finish({ code: 127, stdout, stderr: String(error.message) }))
+    // Resolve on process exit, not on 'close': tools that fork into the
+    // background (wl-copy keeps serving the selection) leave the inherited pipes
+    // open, so 'close' would only arrive after a timeout - which is exactly how
+    // layout-sensitive text used to fall back to US keycodes.
+    child.on('exit', (code, signal) => {
+      const stopped = signal ? 128 : (code ?? 0)
+      setTimeout(() => finish({ code: stopped, stdout, stderr }), 20)
+    })
     child.on('close', (code) => finish({ code: code ?? 0, stdout, stderr }))
     // `input` is the whole command stream for dotool and the typed text for ydotool.
     child.stdin.on('error', () => { /* the tool may exit before reading stdin */ })
@@ -242,10 +250,17 @@ function ydotoolFlavor() {
  * content is restored afterwards.
  */
 async function typeViaClipboard(text) {
-  if (!executableOnPath('wl-copy')) return null
+  if (!executableOnPath('wl-copy')) {
+    process.stderr.write('[nimbus] wl-copy missing; typing keycodes\n')
+    return null
+  }
   const previous = await execTool('wl-paste', ['--no-newline'], { timeout: 1500 })
   const copied = await execTool('wl-copy', [], { input: String(text), timeout: 4000 })
-  if (copied.code !== 0) return null
+  if (copied.code !== 0) {
+    process.stderr.write(`[nimbus] wl-copy failed (${copied.code}): `
+      + `${(copied.stderr || '').trim().slice(0, 120)}; typing keycodes\n`)
+    return null
+  }
   return {
     restore: async () => {
       if (previous.code !== 0 || !previous.stdout) return

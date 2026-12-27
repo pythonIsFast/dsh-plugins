@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url'
 
 import { createEngine } from '../lib/engine.mjs'
 import { createIpcServer, ipcRequest } from '../lib/ipc.mjs'
-import { run, runtimeDir, sessionType, socketPath } from '../lib/driver.mjs'
+import { run, runtimeDir, sessionType, socketPath, typeText } from '../lib/driver.mjs'
 import { captureScreen, scaleClickPlan } from '../lib/vision.mjs'
 import { gdbusAvailable, helperStatus } from '../lib/wayland.mjs'
 
@@ -390,6 +390,15 @@ async function commandServe() {
         case 'hide':
           ipc.broadcast({ type: 'hide' })
           reply({ type: 'ok' })
+          break
+        case 'type':
+          // Type one literal string through the configured input backend. Used by
+          // `nimbus type` and by the test harness, so the exact path (clipboard or
+          // keycodes) is observable instead of being inferred from the screen.
+          typeText(String(message.text ?? '')).then((outcome) => {
+            reply({ type: 'ok', ok: outcome.ok !== false,
+                    detail: outcome.detail ?? outcome.error ?? '' })
+          })
           break
         case 'interpret': {
           // Preview only: ask the planner what a sentence means, execute nothing.
@@ -946,6 +955,17 @@ async function commandSend() {
   return reply.ok === false ? 1 : 0
 }
 
+async function commandType() {
+  const text = options._.join(' ')
+  if (!text) {
+    process.stderr.write('usage: nimbus type "<text>"\n')
+    return 1
+  }
+  const reply = await ipcRequest(socketFile, { type: 'type', text }, { timeout: 15000 })
+  process.stdout.write(`${JSON.stringify(reply)}\n`)
+  return reply.ok === false ? 1 : 0
+}
+
 async function commandAsk() {
   const text = options._.join(' ') || options.text
   if (!text || text === true) {
@@ -1118,6 +1138,7 @@ const handlers = {
   run: commandRun,
   serve: commandServe,
   send: commandSend,
+  type: commandType,
   status: commandStatus,
   toggle: commandToggle,
   ask: commandAsk,

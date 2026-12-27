@@ -462,8 +462,22 @@ export function createEngine(options = {}) {
   }
 
   /** Execute one parsed intent (used by the pattern planner and the LLM planner). */
+  /** Open one http(s) URL through the desktop's URL handler, never by typing it. */
+  async function runOpenUrl(intent) {
+    const steps = []
+    const url = /^https?:\/\//i.test(String(intent.url))
+      ? String(intent.url) : `https://${String(intent.url)}`
+    steps.push(await step('open', `Öffne ${url}`, async () => {
+      const launched = launchArgv(['xdg-open', url])
+      return launched.command
+    }))
+    if (cancelled) throw new CancelledError()
+    return { intent: 'open_url', steps, ok: true, url }
+  }
+
   function runIntent(intent) {
     switch (intent.intent) {
+      case 'open_url': return runOpenUrl(intent)
       case 'open_app': return runOpenApp(intent)
       case 'type_text': return runTypeText(intent)
       case 'web_search': return runWebSearch(intent)
@@ -476,6 +490,7 @@ export function createEngine(options = {}) {
   function planLabel(step) {
     if (step.label) return step.label
     switch (step.action) {
+      case 'open_url': return `Öffne ${step.url}`
       case 'open_app': return `Öffne ${step.app}`
       case 'type_text': return step.target
         ? `Tippe in ${step.target}` : 'Tippe den Text'
@@ -492,6 +507,7 @@ export function createEngine(options = {}) {
   /** Map a model step onto one of the engine's intents. */
   function stepToIntent(step) {
     switch (step.action) {
+      case 'open_url': return { intent: 'open_url', url: step.url }
       case 'open_app': return { intent: 'open_app', app: step.app }
       case 'type_text': return { intent: 'type_text', text: step.text, target: step.target || '' }
       case 'web_search': return { intent: 'web_search', query: step.query, engine: step.engine || 'duckduckgo' }

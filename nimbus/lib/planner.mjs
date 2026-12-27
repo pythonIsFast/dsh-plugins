@@ -11,7 +11,7 @@
  */
 
 export const PLAN_ACTIONS = [
-  'open_app', 'type_text', 'web_search', 'fill_form',
+  'open_app', 'open_url', 'type_text', 'web_search', 'fill_form',
   'click', 'key', 'scroll', 'wait',
 ]
 
@@ -24,6 +24,7 @@ Antworte AUSSCHLIESSLICH mit JSON, ohne Erklärung, ohne Code-Fences:
 Erlaubte Schritte (nur diese):
 {"action":"open_app","app":"<App-Name wie gesagt, z.B. texteditor, rechner, einstellungen>"}
 {"action":"type_text","text":"<einzutippender Text>","target":"<optional Fenster/App>"}
+{"action":"open_url","url":"https://<seite>"}
 {"action":"web_search","query":"<Suchbegriff>","engine":"duckduckgo|google|bing|ecosia"}
 {"action":"fill_form","fields":[{"label":"Vorname","value":"Anna"}]}
 {"action":"click","x":640,"y":400}
@@ -48,6 +49,8 @@ Regeln:
   "Einkaufsfaden". Im Zweifel lieber nachfragen.
 - "in den <App>" gehört als "target" an type_text, nicht als eigener Schritt.
 - Eine Suche im Web ist web_search, keine Tastenkombination.
+- "Gehe auf <Seite>", "öffne <Seite>" mit einer Website ist open_url mit vollständiger
+  https-URL. Tippe niemals eine URL per type_text in Adress- oder Suchfelder.
 - Liegt ein Screenshot bei, nutze ihn: beschreibe in "say" kurz, was du siehst, und
   klicke mit "click" auf die Stelle im Bild, die gemeint ist ("das beste Angebot",
   "der Knopf oben rechts"). Koordinaten beziehen sich immer auf das Bild, nie auf
@@ -148,6 +151,7 @@ export function parsePlan(text) {
     if (action === 'open_app' && !step.app) continue
     if (action === 'type_text' && !step.text) continue
     if (action === 'web_search' && !step.query) continue
+    if (action === 'open_url' && !step.url) continue
     if (action === 'fill_form' && !Array.isArray(step.fields)) continue
     steps.push({
       action,
@@ -155,6 +159,7 @@ export function parsePlan(text) {
       ...(step.text ? { text: String(step.text) } : {}),
       ...(step.target ? { target: String(step.target) } : {}),
       ...(step.query ? { query: String(step.query) } : {}),
+      ...(step.url ? { url: String(step.url) } : {}),
       ...(step.engine ? { engine: String(step.engine).toLowerCase() } : {}),
       ...(Array.isArray(step.fields)
         ? { fields: step.fields.filter((field) => field && field.label).map((field) => ({
