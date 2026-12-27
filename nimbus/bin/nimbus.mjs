@@ -695,6 +695,8 @@ async function commandServe() {
     // accurate, "base" roughly twice as fast on a slow CPU.
     const asrEnv = { ...process.env, DISPLAY: display }
     if (options['whisper-model']) asrEnv.NIMBUS_WHISPER_MODEL = String(options['whisper-model'])
+    // "vosk" streams live text, "whisper" drops the second recogniser.
+    if (options.recognizer) asrEnv.NIMBUS_ASR_ENGINE = String(options.recognizer)
     asrProcess = spawn(python, [ASR, '--stream', '--continuous', '--lang', language], {
       env: asrEnv,
       stdio: ['ignore', 'pipe', 'pipe'],

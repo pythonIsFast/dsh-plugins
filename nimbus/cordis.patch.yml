@@ -18,3 +18,4 @@
         vision: true
         visionWidth: 1600
         whisperModel: ""   # "small" (default) or "base" for roughly half the latency
+        recognizer: ""     # "" or "vosk" = live partials + whisper; "whisper" = one engine

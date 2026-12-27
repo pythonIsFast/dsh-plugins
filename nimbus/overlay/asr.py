@@ -519,7 +519,19 @@ def stream(lang, end_silence=END_SILENCE_S, continuous=False):
     the overlay is resident, so the microphone stays open and every utterance is
     reported, instead of tearing the audio stack down after each sentence.
     """
-    model, _ = load_model(lang)
+    # "vosk" streams live text and hands the finished sentence to whisper;
+    # "whisper" drops the second recogniser entirely: no partials, ~100 MB less
+    # memory, the same final transcript.
+    engine = os.environ.get("NIMBUS_ASR_ENGINE", "vosk").strip().lower()
+    if engine == "whisper":
+        if whisper_model() is None:
+            emit({"type": "error",
+                  "message": "no speech engine: whisper is unavailable and vosk is disabled",
+                  "hint": "install faster-whisper (scripts/setup-asr.sh) or use the vosk engine"})
+            return
+        model = None
+    else:
+        model, _ = load_model(lang)
     source = os.environ.get("NIMBUS_ASR_SOURCE")
     device = None
     if not source:
@@ -529,8 +541,12 @@ def stream(lang, end_silence=END_SILENCE_S, continuous=False):
                   "message": "no microphone source (only monitor outputs are available)",
                   "hint": "connect or enable a microphone; typed input still works"})
             return
-    emit({"type": "ready", "lang": lang, "model": os.path.basename(model_path(lang)),
+    emit({"type": "ready", "lang": lang,
+          "model": (f"whisper-{WHISPER_MODEL}" if model is None
+                    else os.path.basename(model_path(lang))),
           "source": source or device})
+    if model is None:
+        emit({"type": "info", "message": "vosk disabled; whisper transcribes each sentence"})
 
     def _terminate(_signum, _frame):
         reap_stale_recorders()
@@ -670,7 +686,7 @@ def whisper_text(pcm: bytes, lang: str):
 
 def _consume(stream_source, model, end_silence, continuous, source, lang="de"):
     """Read one recorder session and emit partials, finals and one end per utterance."""
-    recognizer = _new_recognizer(model)
+    recognizer = _new_recognizer(model) if model is not None else None
     text, spoken, silence = "", False, 0.0
     spoken_s = 0.0          # seconds above the level threshold, not just "any"
     conf_total, conf_count = 0.0, 0
@@ -728,20 +744,21 @@ def _consume(stream_source, model, end_silence, continuous, source, lang="de"):
             pcm.extend(chunk)
         else:
             preroll.append(chunk)
-        if recognizer.AcceptWaveform(chunk):
-            result = json.loads(recognizer.Result())
-            words = (result.get("text") or "").strip()
-            if words:
-                text = f"{text} {words}".strip()
-                part = _confidence(result.get("result"))
-                if part is not None:
-                    conf_total += part
-                    conf_count += 1
-                emit({"type": "final", "text": text, "confidence": confidence()})
-        else:
-            partial = json.loads(recognizer.PartialResult()).get("partial", "").strip()
-            if partial:
-                emit({"type": "partial", "text": (text + " " + partial).strip()})
+        if recognizer is not None:
+            if recognizer.AcceptWaveform(chunk):
+                result = json.loads(recognizer.Result())
+                words = (result.get("text") or "").strip()
+                if words:
+                    text = f"{text} {words}".strip()
+                    part = _confidence(result.get("result"))
+                    if part is not None:
+                        conf_total += part
+                        conf_count += 1
+                    emit({"type": "final", "text": text, "confidence": confidence()})
+            else:
+                partial = json.loads(recognizer.PartialResult()).get("partial", "").strip()
+                if partial:
+                    emit({"type": "partial", "text": (text + " " + partial).strip()})
         enough_audio = len(pcm) >= SAMPLE_RATE * 2 * MIN_UTTERANCE_S
         # A sentence the small vosk model did not transcribe at all still goes to
         # whisper: "spoken" is a level measurement, not a guess about words.
@@ -754,7 +771,7 @@ def _consume(stream_source, model, end_silence, continuous, source, lang="de"):
             emit_end()
             if not continuous:
                 return
-            recognizer = _new_recognizer(model)
+            recognizer = _new_recognizer(model) if model is not None else None
             text, spoken, silence = "", False, 0.0
             spoken_s = 0.0
             conf_total, conf_count = 0.0, 0
@@ -763,19 +780,20 @@ def _consume(stream_source, model, end_silence, continuous, source, lang="de"):
             emit_end()
             if not continuous:
                 return
-            recognizer = _new_recognizer(model)
+            recognizer = _new_recognizer(model) if model is not None else None
             text, spoken, silence = "", False, 0.0
             spoken_s = 0.0
             conf_total, conf_count = 0.0, 0
             pcm.clear()
-    tail_result = json.loads(recognizer.FinalResult())
-    tail = (tail_result.get("text") or "").strip()
-    if tail:
-        text = f"{text} {tail}".strip()
-        part = _confidence(tail_result.get("result"))
-        if part is not None:
-            conf_total += part
-            conf_count += 1
+    if recognizer is not None:
+        tail_result = json.loads(recognizer.FinalResult())
+        tail = (tail_result.get("text") or "").strip()
+        if tail:
+            text = f"{text} {tail}".strip()
+            part = _confidence(tail_result.get("result"))
+            if part is not None:
+                conf_total += part
+                conf_count += 1
     emit_end()
 
 

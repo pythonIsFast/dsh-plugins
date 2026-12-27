@@ -46,6 +46,8 @@ function resolveConfig(config = {}) {
     // Whisper size for the final transcript: "small" (default, accurate) or
     // "base" (about twice as fast, noticeably weaker on German).
     whisperModel: config.whisperModel ?? '',
+    // "vosk" (live partials + whisper refine) or "whisper" (one recogniser only).
+    recognizer: config.recognizer ?? '',
     // Vision: the planner gets a screenshot of the whole screen. On by default
     // because that is what makes "click the best offer" possible at all; the
     // picture goes to the model provider, so it can be switched off.
@@ -143,6 +145,7 @@ export function apply(ctx, config = {}) {
       '--vision', String(options.vision),
       '--vision-width', String(options.visionWidth),
       ...(options.whisperModel ? ['--whisper-model', String(options.whisperModel)] : []),
+      ...(options.recognizer ? ['--recognizer', String(options.recognizer)] : []),
       ...(caps.inputBackend ? ['--input-backend', caps.inputBackend] : []),
       ...(options.browserCommand ? ['--browser-command', options.browserCommand] : []),
     ], {
