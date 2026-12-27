@@ -17,6 +17,7 @@
 import { spawn } from 'node:child_process'
 import { accessSync, constants, existsSync, readFileSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 /** Every backend name this module understands, in preference order per session. */
 export const INPUT_BACKENDS = ['xtest', 'ydotool', 'dotool', 'none']
@@ -371,11 +372,19 @@ function ydotoolInput() {
 
     async click(x, y, { button = 1 } = {}) {
       const flavor = await ydotoolFlavor()
-      // 0.1.x takes absolute coordinates without a flag; 1.x needs --absolute.
-      const moveArgs = flavor === 'legacy'
-        ? ['mousemove', String(Math.round(x)), String(Math.round(y))]
-        : ['mousemove', '--absolute', String(Math.round(x)), String(Math.round(y))]
-      const moved = await execTool('ydotool', moveArgs)
+      let moved
+      if (flavor === 'legacy') {
+        // ydotool 0.1.x only moves *relative* to the current pointer and has no
+        // --absolute. Push the pointer into the top-left corner first (the
+        // compositor clamps it there), then the offset is the absolute target.
+        const home = await execTool('ydotool', ['mousemove', '-20000', '-20000'])
+        if (home.code !== 0) return verdict(home, 'ydotool mousemove home')
+        moved = await execTool('ydotool',
+          ['mousemove', String(Math.round(x)), String(Math.round(y))])
+      } else {
+        moved = await execTool('ydotool',
+          ['mousemove', '--absolute', String(Math.round(x)), String(Math.round(y))])
+      }
       if (moved.code !== 0) return verdict(moved, 'ydotool mousemove')
       let code
       if (flavor === 'legacy') {
@@ -518,6 +527,37 @@ function noneInput() {
 }
 
 /** Wrap one backend behind the four methods the driver needs. */
+/** Path of the absolute-pointer helper shipped next to the overlay. */
+const POINTER_HELPER = fileURLToPath(new URL('../overlay/pointer.py', import.meta.url))
+
+/**
+ * Click at an absolute position through /dev/uinput.
+ *
+ * Relative motion is unusable for an agent: the compositor scales it by the
+ * pointer acceleration curve, so "move to 960,540" lands somewhere else. The
+ * helper creates a virtual pointer with absolute axes, which maps linearly onto
+ * the screen. Coordinates are the 0..32767 range libinput expects.
+ */
+export async function clickAbsolutely(absX, absY, { button = 1 } = {}) {
+  if (process.env.NIMBUS_TRACE) {
+    process.stderr.write(`[trace] absolute click ${absX},${absY}\n`)
+  }
+  const python = executableOnPath('python3')
+  if (!python) return { ok: false, detail: 'python3 missing for the absolute pointer' }
+  const result = await execTool(python, [POINTER_HELPER, 'click',
+    String(Math.round(absX)), String(Math.round(absY)), String(button)], { timeout: 6000 })
+  return verdict(result, `absolute click ${Math.round(absX)},${Math.round(absY)}`)
+}
+
+/** Scroll through the same absolute pointer (wheel buttons 4 and 5). */
+export async function scrollAbsolutely(up, steps) {
+  const python = executableOnPath('python3')
+  if (!python) return { ok: false, detail: 'python3 missing for the absolute pointer' }
+  const result = await execTool(python, [POINTER_HELPER, 'scroll',
+    up ? 'up' : 'down', String(Math.max(1, steps))], { timeout: 8000 })
+  return verdict(result, `absolute scroll ${up ? 'up' : 'down'} ${steps}`)
+}
+
 export function createInput(backend = detectInputBackend()) {
   if (backend === 'ydotool') return ydotoolInput()
   if (backend === 'dotool') return dotoolInput()

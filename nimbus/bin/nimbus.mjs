@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url'
 
 import { createEngine } from '../lib/engine.mjs'
 import { createIpcServer, ipcRequest } from '../lib/ipc.mjs'
-import { run, runtimeDir, sessionType, socketPath, typeText } from '../lib/driver.mjs'
+import { click, run, runtimeDir, sessionType, socketPath, typeText } from '../lib/driver.mjs'
 import { captureScreen, scaleClickPlan } from '../lib/vision.mjs'
 import { gdbusAvailable, helperStatus } from '../lib/wayland.mjs'
 
@@ -398,6 +398,14 @@ async function commandServe() {
           typeText(String(message.text ?? '')).then((outcome) => {
             reply({ type: 'ok', ok: outcome.ok !== false,
                     detail: outcome.detail ?? outcome.error ?? '' })
+          })
+          break
+        case 'click':
+          // Same for the pointer: proves whether a planned coordinate really lands
+          // where it was aimed on this desktop.
+          click(Number(message.x ?? 0), Number(message.y ?? 0),
+            { button: Number(message.button ?? 1) }).then((outcome) => {
+            reply({ type: 'ok', ok: outcome.ok !== false, detail: outcome.error ?? '' })
           })
           break
         case 'interpret': {
@@ -960,6 +968,17 @@ async function commandSend() {
   return reply.ok === false ? 1 : 0
 }
 
+async function commandClick() {
+  const [x, y] = options._.map(Number)
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    process.stderr.write('usage: nimbus click <x> <y>\n')
+    return 1
+  }
+  const reply = await ipcRequest(socketFile, { type: 'click', x, y }, { timeout: 10000 })
+  process.stdout.write(`${JSON.stringify(reply)}\n`)
+  return reply.ok === false ? 1 : 0
+}
+
 async function commandType() {
   const text = options._.join(' ')
   if (!text) {
@@ -1144,6 +1163,7 @@ const handlers = {
   serve: commandServe,
   send: commandSend,
   type: commandType,
+  click: commandClick,
   status: commandStatus,
   toggle: commandToggle,
   ask: commandAsk,

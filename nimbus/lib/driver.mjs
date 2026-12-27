@@ -16,7 +16,7 @@ import { spawn } from 'node:child_process'
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createInput, detectInputBackend } from './uinput.mjs'
+import { clickAbsolutely, createInput, detectInputBackend } from './uinput.mjs'
 import {
   BUS_NAME as HELPER_BUS_NAME,
   focusWindow as helperFocusWindow,
@@ -78,6 +78,21 @@ export function spawnDetached(command, args = []) {
 
 /** Display geometry in pixels. */
 export async function displayGeometry() {
+  if (sessionType() !== 'x11') {
+    // No X server to ask on Wayland: Mutter's DisplayConfig knows the mode and
+    // the scale, and that is all an absolute pointer needs.
+    const state = await run('gdbus', ['call', '--session',
+      '--dest', 'org.gnome.Mutter.DisplayConfig',
+      '--object-path', '/org/gnome/Mutter/DisplayConfig',
+      '--method', 'org.gnome.Mutter.DisplayConfig.GetCurrentState'], { timeout: 4000 })
+    const match = /'(\d+)x(\d+)@[^']+',\s*(\d+),\s*(\d+),[^,]+,\s*([\d.]+)/.exec(state.stdout)
+    if (match) {
+      const scale = Number(match[5]) || 1
+      return { width: Math.round(Number(match[3]) / scale),
+               height: Math.round(Number(match[4]) / scale) }
+    }
+    return { width: 0, height: 0 }
+  }
   const result = await xdotool(['getdisplaygeometry'])
   const [width, height] = result.stdout.trim().split(/\s+/).map(Number)
   return { width: width || 1280, height: height || 800 }
@@ -393,7 +408,23 @@ export async function pressKey(combination, { repeat = 1 } = {}) {
 }
 
 export async function click(x, y, { button = 1 } = {}) {
-  if (inputBackend() !== 'xtest') return forward('click', x, y, { button })
+  if (inputBackend() !== 'xtest') {
+    // Absolute first: relative motion is bent by pointer acceleration, so a
+    // planned coordinate would land somewhere else. Falls back to the backend's
+    // own pointer when the uinput helper is unavailable.
+    if (sessionType() !== 'x11') {
+      const geometry = await displayGeometry()
+      if (geometry.width > 1 && geometry.height > 1) {
+        const absX = Math.round((Math.min(Math.max(x, 0), geometry.width - 1)
+          / (geometry.width - 1)) * 32767)
+        const absY = Math.round((Math.min(Math.max(y, 0), geometry.height - 1)
+          / (geometry.height - 1)) * 32767)
+        const absolute = await clickAbsolutely(absX, absY, { button })
+        if (absolute.ok !== false) return absolute
+      }
+    }
+    return forward('click', x, y, { button })
+  }
   const result = await xdotool(['mousemove', String(Math.round(x)), String(Math.round(y)),
     'click', String(button)])
   return { ok: result.code === 0 }
