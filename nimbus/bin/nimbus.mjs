@@ -736,7 +736,10 @@ async function commandServe() {
         asrReason = null
         if (payload.source) log(`listening on ${payload.source}`)
       } else if (payload.type === 'end') {
-        const text = (payload.text || voiceBuffer || '').trim()
+        // An empty worker transcript means "nothing was said"; falling back to
+        // the accumulated partials would revive exactly the noise the worker
+        // just rejected.
+        const text = String(payload.text ?? voiceBuffer ?? '').trim()
         if (text) log(`heard: "${text}"`)
         const confidence = payload.confidence ?? voiceConfidence
         const asrEngine = payload.engine ?? null

@@ -65,6 +65,11 @@ WHISPER_ROOT = os.path.join(os.path.expanduser("~"), ".local", "share", "nimbus"
                             "whisper")
 WHISPER_THREADS = max(2, min(10, os.cpu_count() or 4))
 MIN_UTTERANCE_S = 0.25  # shorter audio is a click, not a sentence
+# Room noise crosses the level threshold often enough to start an "utterance";
+# requiring a minimum of real speech and a minimum energy over the finished audio
+# keeps Vosk/Whisper from inventing sentences out of silence.
+MIN_SPEECH_S = 0.55     # seconds above the level threshold before a sentence ends
+MIN_UTTERANCE_RMS = 320  # quieter than this after the fact was never speech
 # Whisper invents its own spelling of compounds ("Text-Editor", "X-Tool") and does
 # not know command words at all. A German prompt with the vocabulary this agent
 # actually needs fixes both: measured "Öffne den Texteditor." instead of
@@ -164,6 +169,15 @@ def level_of(chunk: bytes) -> float:
     samples = struct.unpack(f"<{count}h", chunk[:count * 2])
     rms = math.sqrt(sum(sample * sample for sample in samples) / count)
     return min(1.0, rms / 6000.0)
+
+
+def pcm_rms(data: bytes) -> float:
+    """Absolute RMS of finished s16le audio; 0 for an empty buffer."""
+    count = len(data) // 2
+    if count == 0:
+        return 0.0
+    samples = struct.unpack(f"<{count}h", data[:count * 2])
+    return math.sqrt(sum(sample * sample for sample in samples) / count)
 
 
 def file_stream(path, loop=False):
@@ -612,16 +626,19 @@ def whisper_text(pcm: bytes, lang: str):
         segments, _info = model.transcribe(
             audio, language=lang, beam_size=1,
             initial_prompt=prompt_for(lang),
-            # The daemon only calls this for an utterance it has already seen
-            # speech in, so an extra VAD pass costs 200 ms and buys nothing.
-            vad_filter=False, without_timestamps=True,
+            # Whisper writes whole sentences out of room noise when it is fed
+            # silence, so both of its own guards stay on: a VAD pass in front and
+            # the no-speech/log-probability thresholds.
+            vad_filter=True, without_timestamps=True,
             condition_on_previous_text=False,
             # Deterministic and without the temperature fallback chain: a retry
             # loop would double the latency of exactly the hard sentences.
-            temperature=0.0, compression_ratio_threshold=None,
-            log_prob_threshold=None, no_speech_threshold=None)
+            temperature=0.0, compression_ratio_threshold=2.4,
+            log_prob_threshold=-1.0, no_speech_threshold=0.6)
         pieces, logprobs = [], []
         for segment in segments:
+            if float(getattr(segment, "no_speech_prob", 0.0)) > 0.6:
+                continue
             text = (segment.text or "").strip()
             if text:
                 pieces.append(text)
@@ -635,7 +652,10 @@ def whisper_text(pcm: bytes, lang: str):
         if text.endswith(".") and not text.endswith(".."):
             text = text[:-1].rstrip()
         if not text:
-            return None
+            # Deliberately an empty transcript, not None: None means "whisper
+            # failed" and would fall back to the vosk guess this guard exists to
+            # suppress.
+            return "", 0.0
         confidence = max(0.0, min(1.0, math.exp(sum(logprobs) / len(logprobs))))
         return text, round(confidence, 3)
     except Exception as exc:  # noqa: BLE001 - fall back to the vosk text
@@ -647,6 +667,7 @@ def _consume(stream_source, model, end_silence, continuous, source, lang="de"):
     """Read one recorder session and emit partials, finals and one end per utterance."""
     recognizer = _new_recognizer(model)
     text, spoken, silence = "", False, 0.0
+    spoken_s = 0.0          # seconds above the level threshold, not just "any"
     conf_total, conf_count = 0.0, 0
     streaming = False
     # The utterance audio itself, so Whisper can transcribe it again properly. A
@@ -670,6 +691,10 @@ def _consume(stream_source, model, end_silence, continuous, source, lang="de"):
         # capsule would keep saying "listening" while nothing is listened to.
         emit({"type": "decoding"})
         said, conf, engine = finish()
+        # Nothing intelligible: do not hand a phantom sentence to the planner.
+        if not said.strip():
+            emit({"type": "info", "message": "no speech recognised"})
+            return
         emit({"type": "final", "text": said, "confidence": conf, "engine": engine})
         emit({"type": "end", "text": said, "confidence": conf, "engine": engine})
 
@@ -688,6 +713,7 @@ def _consume(stream_source, model, end_silence, continuous, source, lang="de"):
         if level > SILENCE_RMS / 6000.0:
             silence = 0.0
             spoken = True
+            spoken_s += len(chunk) / 2 / SAMPLE_RATE
         else:
             silence += CHUNK / 2 / SAMPLE_RATE
         if spoken:
@@ -714,12 +740,18 @@ def _consume(stream_source, model, end_silence, continuous, source, lang="de"):
         enough_audio = len(pcm) >= SAMPLE_RATE * 2 * MIN_UTTERANCE_S
         # A sentence the small vosk model did not transcribe at all still goes to
         # whisper: "spoken" is a level measurement, not a guess about words.
-        if spoken and silence >= end_silence and (text or enough_audio):
+        # A sentence only ends when real speech happened: noise that flickers
+        # over the threshold must not accumulate into an "utterance" for the
+        # model to hallucinate about.
+        if (spoken and silence >= end_silence and (text or enough_audio)
+                and spoken_s >= MIN_SPEECH_S
+                and pcm_rms(bytes(pcm)) >= MIN_UTTERANCE_RMS):
             emit_end()
             if not continuous:
                 return
             recognizer = _new_recognizer(model)
             text, spoken, silence = "", False, 0.0
+            spoken_s = 0.0
             conf_total, conf_count = 0.0, 0
             pcm.clear()
         elif silence >= MAX_SILENCE_S:
@@ -728,6 +760,7 @@ def _consume(stream_source, model, end_silence, continuous, source, lang="de"):
                 return
             recognizer = _new_recognizer(model)
             text, spoken, silence = "", False, 0.0
+            spoken_s = 0.0
             conf_total, conf_count = 0.0, 0
             pcm.clear()
     tail_result = json.loads(recognizer.FinalResult())
