@@ -395,7 +395,11 @@ export default class NimbusHelperExtension extends Extension {
                     (source, result) => {
                         try {
                             source.screenshot_area_finish(result);
-                            done(stream.steal_as_bytes().toArray());
+                            // g_memory_output_stream_steal_as_bytes() asserts that
+                            // the stream is closed; without this it returns null.
+                            stream.close(null);
+                            const bytes = stream.steal_as_bytes();
+                            done(bytes ? bytes.toArray() : null);
                         } catch (e) {
                             console.error(`[nimbus-helper] screenshot_area failed: ${e}`);
                             done(null);
