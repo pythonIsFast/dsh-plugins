@@ -916,6 +916,14 @@ async function commandServe() {
       try { overlayProcess.kill('SIGTERM') } catch { /* already gone */ }
       overlayProcess = null
     }
+    if (shellOverlay) {
+      // Also clean the Shell side: otherwise the capsule stays visible and dead.
+      try {
+        await run('gdbus', ['call', '--session', '--dest', 'org.nimbus.Helper',
+          '--object-path', '/org/nimbus/Helper',
+          '--method', 'org.nimbus.Helper1.HideOverlay'], { timeout: 1500 })
+      } catch { /* the shell may already be gone */ }
+    }
     try { await ipc.close() } catch { /* already closed */ }
     setTimeout(() => process.exit(0), 120)
   }
@@ -928,6 +936,15 @@ async function commandServe() {
   }
   await ipc.listen()
   startOverlay()
+  // The Shell keeps its capsule actor across daemon restarts, so a fresh daemon
+  // has to clear whatever an earlier one left on screen.
+  if (shellOverlay) {
+    shellOverlayHidden = true
+    shellOverlayPushed = null
+    await run('gdbus', ['call', '--session', '--dest', 'org.nimbus.Helper',
+      '--object-path', '/org/nimbus/Helper',
+      '--method', 'org.nimbus.Helper1.HideOverlay'], { timeout: 1500 })
+  }
   if (alwaysListen) {
     setTimeout(() => {
       if (shuttingDown) return
